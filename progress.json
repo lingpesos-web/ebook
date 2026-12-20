@@ -8,5 +8,13 @@
     "chapter_idx": 586,
     "scroll_pct": 0.0,
     "bookmarks": []
+  },
+  "_preferences": {
+    "trad_chinese": true,
+    "theme_idx": 0,
+    "speed": 28,
+    "font_size": 25,
+    "brightness": 90,
+    "tts_rate": 1.1
   }
 }
