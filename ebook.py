@@ -3,6 +3,7 @@ import os
 import re
 import json
 import time
+import threading
 import base64
 import requests
 import chardet
@@ -41,9 +42,8 @@ def get_github_config():
         pass
     return None
 
-def github_push_file(file_path, content_bytes, commit_message):
-    """Push a local file (book or progress.json) directly to GitHub repo."""
-    cfg = get_github_config()
+def github_push_file_with_cfg(cfg, file_path, content_bytes, commit_message):
+    """Push a file to GitHub using a pre-fetched config dict (thread-safe)."""
     if not cfg:
         return False, "Local Mode"
 
@@ -53,22 +53,29 @@ def github_push_file(file_path, content_bytes, commit_message):
         "Accept": "application/vnd.github.v3+json"
     }
 
-    r = requests.get(url, headers=headers, params={"ref": cfg["branch"]})
-    sha = r.json().get("sha") if r.status_code == 200 else None
+    try:
+        r = requests.get(url, headers=headers, params={"ref": cfg["branch"]}, timeout=10)
+        sha = r.json().get("sha") if r.status_code == 200 else None
 
-    encoded_content = base64.b64encode(content_bytes).decode("utf-8")
-    payload = {
-        "message": commit_message,
-        "content": encoded_content,
-        "branch": cfg["branch"]
-    }
-    if sha:
-        payload["sha"] = sha
+        encoded_content = base64.b64encode(content_bytes).decode("utf-8")
+        payload = {
+            "message": commit_message,
+            "content": encoded_content,
+            "branch": cfg["branch"]
+        }
+        if sha:
+            payload["sha"] = sha
 
-    put_resp = requests.put(url, headers=headers, json=payload)
-    if put_resp.status_code in (200, 201):
-        return True, "Synced"
-    return False, f"Sync error: {put_resp.status_code}"
+        put_resp = requests.put(url, headers=headers, json=payload, timeout=10)
+        if put_resp.status_code in (200, 201):
+            return True, "Synced"
+        return False, f"Sync error: {put_resp.status_code}"
+    except Exception as exc:
+        return False, f"Sync error: {exc}"
+
+def github_push_file(file_path, content_bytes, commit_message):
+    """Push a local file (book or progress.json) directly to GitHub repo."""
+    return github_push_file_with_cfg(get_github_config(), file_path, content_bytes, commit_message)
 
 def github_pull_progress():
     """Fetch the latest progress.json from GitHub on initial session boot."""
@@ -144,12 +151,20 @@ def ensure_book_entry(db, book_name):
         entry["bookmarks"] = []
     return entry
 
-def save_progress(progress_data, sync_cloud=True):
+def save_progress(progress_data, sync_cloud=True, background=False):
     raw_bytes = json.dumps(progress_data, ensure_ascii=False, indent=2).encode("utf-8")
     with open(PROGRESS_FILE, "wb") as f:
         f.write(raw_bytes)
     if sync_cloud:
-        return github_push_file(PROGRESS_FILE, raw_bytes, "Auto-sync reading progress")
+        cfg = get_github_config()
+        if background and cfg:
+            threading.Thread(
+                target=github_push_file_with_cfg,
+                args=(cfg, PROGRESS_FILE, raw_bytes, "Auto-sync reading progress"),
+                daemon=True,
+            ).start()
+            return True, "Syncing"
+        return github_push_file_with_cfg(cfg, PROGRESS_FILE, raw_bytes, "Auto-sync reading progress")
     return True, "Saved locally"
 
 # --- TEXT DECODING & CHAPTER PARSING ---
@@ -352,7 +367,7 @@ READER_HTML = """
     <div id="reader-viewport">
         <div id="chapter-title"></div>
         <div id="paragraphs-container"></div>
-        <div id="chapter-end-note">— 本章完結 (請從左側欄點擊「下一章 ➡️」) —</div>
+        <div id="chapter-end-note">— 本章完結 · 自動滾動將無縫續讀下一章 —</div>
     </div>
 
     <div id="bottom-ribbon">
@@ -579,8 +594,13 @@ p.novel-para.speaking-active {
 #chapter-end-note {
     text-align: center;
     padding: 40px 0;
-    opacity: 0.6;
+    opacity: 0.72;
     font-size: 14px;
+    cursor: pointer;
+}
+#chapter-end-note:hover {
+    opacity: 1;
+    color: var(--accent-color);
 }
 
 #tap-toast {
@@ -617,7 +637,7 @@ p.novel-para.speaking-active {
 
 READER_JS = """
 export default function(component) {
-    const { data, parentElement } = component;
+    const { data, parentElement, setTriggerValue } = component;
     const themes = ["theme-dark", "theme-day", "theme-green", "theme-sepia"];
 
     const shell = parentElement.querySelector("#reader-shell");
@@ -627,6 +647,7 @@ export default function(component) {
         const viewport = shell.querySelector("#reader-viewport");
         const titleEl = shell.querySelector("#chapter-title");
         const container = shell.querySelector("#paragraphs-container");
+        const endNoteEl = shell.querySelector("#chapter-end-note");
         const scrollBtn = shell.querySelector("#scroll-toggle-btn");
         const themeBtn = shell.querySelector("#theme-btn");
         const ttsBtn = shell.querySelector("#tts-btn");
@@ -646,6 +667,9 @@ export default function(component) {
             chapterIdx: 0,
             chapterTitle: "",
             chapterKey: null,
+            hasNextChapter: false,
+            advancingChapterKey: null,
+            chapterLoadedAt: performance.now(),
             jumpId: null,
             prefSig: null,
             paragraphs: [],
@@ -665,6 +689,7 @@ export default function(component) {
             touchStartX: 0,
             isDraggingTouch: false,
             synth: window.speechSynthesis || null,
+            setTriggerValue: null,
         };
 
         const publishLiveState = () => {
@@ -752,6 +777,24 @@ export default function(component) {
             publishLiveState();
         };
 
+        const triggerNextChapter = (keepScrolling, keepSpeaking = false) => {
+            if (!ctrl.setTriggerValue || !ctrl.hasNextChapter) return;
+            if (ctrl.advancingChapterKey === ctrl.chapterKey) return;
+            ctrl.advancingChapterKey = ctrl.chapterKey;
+            showToast("📖 自動進入下一章...");
+            ctrl.setTriggerValue("reader_event", {
+                type: "next_chapter",
+                chapter_idx: ctrl.chapterIdx,
+                keep_scrolling: Boolean(keepScrolling),
+                keep_speaking: Boolean(keepSpeaking),
+                speed: ctrl.scrollSpeed,
+                font_size: ctrl.fontSize,
+                brightness: ctrl.brightness,
+                theme_idx: ctrl.themeIdx,
+                ts: Date.now()
+            });
+        };
+
         const autoScrollStep = (timestamp) => {
             if (!ctrl.isScrolling) return;
             if (!ctrl.lastFrameTime) ctrl.lastFrameTime = timestamp;
@@ -768,7 +811,15 @@ export default function(component) {
             }
 
             if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 2) {
-                setScrollingState(false, "🎉 已到達本章底部");
+                if (ctrl.hasNextChapter) {
+                    if (performance.now() - ctrl.chapterLoadedAt < 1200) {
+                        ctrl.rafId = requestAnimationFrame(autoScrollStep);
+                        return;
+                    }
+                    triggerNextChapter(true, false);
+                    return;
+                }
+                setScrollingState(false, "🎉 已到達全書結尾");
                 return;
             }
             ctrl.rafId = requestAnimationFrame(autoScrollStep);
@@ -799,8 +850,16 @@ export default function(component) {
         };
 
         const speakParagraph = (index) => {
-            if (!ctrl.isSpeaking || index >= ctrl.paragraphs.length) {
+            if (!ctrl.isSpeaking) {
                 stopTTS();
+                return;
+            }
+            if (index >= ctrl.paragraphs.length) {
+                if (ctrl.hasNextChapter) {
+                    triggerNextChapter(false, true);
+                } else {
+                    stopTTS();
+                }
                 return;
             }
             container.querySelectorAll("p.novel-para").forEach((p) => p.classList.remove("speaking-active"));
@@ -939,18 +998,30 @@ export default function(component) {
 
         viewport.addEventListener("scroll", updateProgress, { passive: true });
 
+        endNoteEl.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (ctrl.hasNextChapter) {
+                triggerNextChapter(ctrl.isScrolling, ctrl.isSpeaking);
+            }
+        });
+
         ctrl.syncFromData = (incoming) => {
             if (!incoming) return;
             ctrl.book = incoming.book || "";
             ctrl.chapterIdx = incoming.chapter_idx || 0;
             ctrl.chapterTitle = incoming.title || "";
+            ctrl.hasNextChapter = Boolean(incoming.has_next);
             ctrl.ttsRate = Number(incoming.tts_rate) || 1.1;
 
             const chapterChanged = incoming.chapter_key !== ctrl.chapterKey;
             if (chapterChanged) {
-                if (ctrl.isScrolling) setScrollingState(false, null, true);
-                if (ctrl.isSpeaking) stopTTS();
+                const resumeScroll = Boolean(incoming.auto_scroll);
+                const resumeSpeak = Boolean(incoming.auto_speak);
+                if (ctrl.isScrolling && !resumeScroll) setScrollingState(false, null, true);
+                if (ctrl.isSpeaking && !resumeSpeak) stopTTS();
                 ctrl.chapterKey = incoming.chapter_key;
+                ctrl.advancingChapterKey = null;
+                ctrl.chapterLoadedAt = performance.now();
                 ctrl.paragraphs = Array.isArray(incoming.paragraphs) ? incoming.paragraphs : [];
                 titleEl.textContent = ctrl.chapterTitle;
                 container.textContent = "";
@@ -966,6 +1037,10 @@ export default function(component) {
                 container.appendChild(frag);
             }
 
+            endNoteEl.textContent = ctrl.hasNextChapter
+                ? "— 本章完結 · 自動滾動將無縫續讀下一章 (點擊立即前往 ➡️) —"
+                : "— 全書完結 —";
+
             if (incoming.pref_sig !== ctrl.prefSig) {
                 ctrl.prefSig = incoming.pref_sig;
                 applyTheme(incoming.theme_idx || 0);
@@ -977,11 +1052,23 @@ export default function(component) {
             if (incoming.jump_id !== ctrl.jumpId) {
                 ctrl.jumpId = incoming.jump_id;
                 const targetPct = Math.min(100, Math.max(0, Number(incoming.target_scroll_pct) || 0));
+                const shouldResumeScroll = Boolean(incoming.auto_scroll);
+                const shouldResumeSpeak = Boolean(incoming.auto_speak);
                 requestAnimationFrame(() => {
                     requestAnimationFrame(() => {
                         const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
                         viewport.scrollTop = (targetPct / 100.0) * maxScroll;
+                        ctrl.pixelAccumulator = 0;
+                        ctrl.lastFrameTime = null;
                         updateProgress();
+                        if (shouldResumeScroll) {
+                            setScrollingState(true, null, true);
+                        } else if (shouldResumeSpeak && ctrl.synth && ctrl.paragraphs.length > 0) {
+                            ctrl.isSpeaking = true;
+                            ttsBtn.textContent = "⏹ 停止朗讀";
+                            ctrl.synth.cancel();
+                            speakParagraph(0);
+                        }
                     });
                 });
             } else {
@@ -997,6 +1084,7 @@ export default function(component) {
     }
 
     const ctrl = shell.__readerCtrl;
+    ctrl.setTriggerValue = setTriggerValue;
     ctrl.syncFromData(data);
 
     const onKeyDown = (e) => {
@@ -1129,12 +1217,16 @@ with st.sidebar:
         st.session_state.chap_selector = saved_chap_idx
 
     # Apply pending chapter or bookmark jump before selectbox renders
+    auto_resume_scroll = False
+    auto_resume_speak = False
     if "_pending_jump" in st.session_state:
         jmp = st.session_state.pop("_pending_jump")
         st.session_state.chapter_idx = min(max(0, int(jmp["chapter_idx"])), len(chapters) - 1)
         st.session_state.scroll_pct = float(jmp["scroll_pct"])
         st.session_state.jump_id += 1
         st.session_state.chap_selector = st.session_state.chapter_idx
+        auto_resume_scroll = bool(jmp.get("auto_scroll", False))
+        auto_resume_speak = bool(jmp.get("auto_speak", False))
 
     # Clamp bounds only (do not clobber user's new dropdown selection)
     st.session_state.chapter_idx = min(max(0, int(st.session_state.chapter_idx)), len(chapters) - 1)
@@ -1342,7 +1434,10 @@ st.markdown("""
 </style>
 """, unsafe_allow_html=True)
 
-reader_component(
+if "last_reader_event_ts" not in st.session_state:
+    st.session_state.last_reader_event_ts = 0
+
+reader_res = reader_component(
     key="main_reader",
     data={
         "book": selected_book,
@@ -1350,8 +1445,11 @@ reader_component(
         "chapter_key": f"{selected_book}::{st.session_state.chapter_idx}::{int(trad_toggle)}",
         "title": current_title,
         "paragraphs": paragraphs,
+        "has_next": st.session_state.chapter_idx < len(chapters) - 1,
         "jump_id": st.session_state.jump_id,
         "target_scroll_pct": float(st.session_state.scroll_pct),
+        "auto_scroll": auto_resume_scroll,
+        "auto_speak": auto_resume_speak,
         "pref_sig": f"{initial_theme_idx}:{default_speed}:{default_font}:{default_bright}",
         "theme_idx": initial_theme_idx,
         "speed": int(default_speed),
@@ -1359,4 +1457,38 @@ reader_component(
         "brightness": int(default_bright),
         "tts_rate": float(default_tts_rate),
     },
+    on_reader_event_change=lambda: None,
 )
+
+reader_evt = reader_res.reader_event if reader_res else None
+if isinstance(reader_evt, dict):
+    evt_ts = int(reader_evt.get("ts", 0))
+    if evt_ts > st.session_state.last_reader_event_ts:
+        st.session_state.last_reader_event_ts = evt_ts
+        if reader_evt.get("type") == "next_chapter":
+            next_chap = st.session_state.chapter_idx + 1
+            if next_chap < len(chapters):
+                live_speed = int(min(100, max(1, reader_evt.get("speed", default_speed))))
+                live_font = int(min(42, max(16, reader_evt.get("font_size", default_font))))
+                live_bright = int(min(100, max(20, reader_evt.get("brightness", default_bright))))
+                live_theme_idx = int(reader_evt.get("theme_idx", initial_theme_idx)) % len(THEME_OPTIONS)
+
+                entry = ensure_book_entry(progress_db, selected_book)
+                entry["chapter_idx"] = next_chap
+                entry["scroll_pct"] = 0.0
+                progress_db["_last_book"] = selected_book
+                save_progress(progress_db, sync_cloud=True, background=True)
+
+                st.session_state._pending_prefs = {
+                    "theme_idx": live_theme_idx,
+                    "speed": live_speed,
+                    "font_size": live_font,
+                    "brightness": live_bright,
+                }
+                st.session_state._pending_jump = {
+                    "chapter_idx": next_chap,
+                    "scroll_pct": 0.0,
+                    "auto_scroll": bool(reader_evt.get("keep_scrolling", False)),
+                    "auto_speak": bool(reader_evt.get("keep_speaking", False)),
+                }
+                st.rerun()
