@@ -1,8 +1,8 @@
 import streamlit as st
-import streamlit.components.v1 as components
 import os
 import re
 import json
+import time
 import base64
 import requests
 import chardet
@@ -10,7 +10,7 @@ from opencc import OpenCC
 
 # --- PAGE CONFIGURATION ---
 st.set_page_config(
-    page_title="My Books | 紅果私人書屋",
+    page_title="Hongguo Reader | 紅果私人書屋",
     page_icon="📖",
     layout="wide",
     initial_sidebar_state="expanded"
@@ -20,6 +20,13 @@ st.set_page_config(
 BOOKS_DIR = "books"
 PROGRESS_FILE = "progress.json"
 os.makedirs(BOOKS_DIR, exist_ok=True)
+
+THEME_OPTIONS = [
+    "夜間深黑 (Dark)",
+    "日間純白 (Day)",
+    "紅果護眼綠 (Green)",
+    "溫潤羊皮紙 (Sepia)"
+]
 
 # --- GITHUB CLOUD SYNC HELPERS ---
 def get_github_config():
@@ -38,17 +45,17 @@ def github_push_file(file_path, content_bytes, commit_message):
     """Push a local file (book or progress.json) directly to GitHub repo."""
     cfg = get_github_config()
     if not cfg:
-        return False, "Local Mode (Set GitHub Secrets for Cloud Sync)"
-    
+        return False, "Local Mode"
+
     url = f"https://api.github.com/repos/{cfg['repo']}/contents/{file_path}"
     headers = {
         "Authorization": f"token {cfg['token']}",
         "Accept": "application/vnd.github.v3+json"
     }
-    
+
     r = requests.get(url, headers=headers, params={"ref": cfg["branch"]})
     sha = r.json().get("sha") if r.status_code == 200 else None
-    
+
     encoded_content = base64.b64encode(content_bytes).decode("utf-8")
     payload = {
         "message": commit_message,
@@ -57,10 +64,10 @@ def github_push_file(file_path, content_bytes, commit_message):
     }
     if sha:
         payload["sha"] = sha
-        
+
     put_resp = requests.put(url, headers=headers, json=payload)
     if put_resp.status_code in (200, 201):
-        return True, "Synced to GitHub Cloud"
+        return True, "Synced"
     return False, f"Sync error: {put_resp.status_code}"
 
 def github_pull_progress():
@@ -109,7 +116,7 @@ def github_sync_books_list():
                             with open(local_path, "wb") as f:
                                 f.write(book_resp.content)
 
-# --- PROGRESS MANAGEMENT ---
+# --- PROGRESS & BOOKMARK MANAGEMENT ---
 def load_progress():
     if "cloud_pulled" not in st.session_state:
         st.session_state.cloud_pulled = True
@@ -117,7 +124,7 @@ def load_progress():
         cloud_data = github_pull_progress()
         if cloud_data:
             return cloud_data
-            
+
     if os.path.exists(PROGRESS_FILE):
         try:
             with open(PROGRESS_FILE, "r", encoding="utf-8") as f:
@@ -125,6 +132,17 @@ def load_progress():
         except Exception:
             return {}
     return {}
+
+def ensure_book_entry(db, book_name):
+    entry = db.get(book_name)
+    if not isinstance(entry, dict):
+        entry = {"chapter_idx": 0, "scroll_pct": 0.0, "bookmarks": []}
+        db[book_name] = entry
+    entry.setdefault("chapter_idx", 0)
+    entry.setdefault("scroll_pct", 0.0)
+    if not isinstance(entry.get("bookmarks"), list):
+        entry["bookmarks"] = []
+    return entry
 
 def save_progress(progress_data, sync_cloud=True):
     raw_bytes = json.dumps(progress_data, ensure_ascii=False, indent=2).encode("utf-8")
@@ -150,92 +168,934 @@ def decode_txt_bytes(raw_bytes):
 def parse_novel_chapters(book_name, convert_to_trad=False):
     path = os.path.join(BOOKS_DIR, book_name)
     if not os.path.exists(path):
-        return [{"title": "Empty", "paras": ["Book file not found."]}]
-        
+        return [("Empty", "Book file not found.")]
+
     with open(path, "rb") as f:
         raw_bytes = f.read()
-        
+
     text = decode_txt_bytes(raw_bytes)
     if convert_to_trad:
         cc = OpenCC("s2hk")
         text = cc.convert(text)
-        
+
     pattern = re.compile(
         r"(?m)^[ \t　]*(?:第[0-9零一二三四五六七八九十百千万萬千兩]+[章節回卷集部篇]|Chapter\s+\d+|CHAPTER\s+\d+|【第.+?章】).*$"
     )
     matches = list(pattern.finditer(text))
-    
+
     chapters = []
     if not matches:
         chunk_size = 4500
         for idx, i in enumerate(range(0, len(text), chunk_size)):
-            segment = text[i:i + chunk_size]
-            paras = [p.strip() for p in segment.splitlines() if p.strip()]
-            chapters.append({"title": f"Part {idx + 1}", "paras": paras})
+            chapters.append((f"Part {idx + 1}", text[i:i + chunk_size]))
         return chapters
-        
+
     if matches[0].start() > 100:
         prologue = text[:matches[0].start()].strip()
         if prologue:
-            paras = [p.strip() for p in prologue.splitlines() if p.strip()]
-            if paras:
-                chapters.append({"title": "序章 / Prologue", "paras": paras})
-            
+            chapters.append(("序章 / Prologue", prologue))
+
     for i, m in enumerate(matches):
         title = m.group(0).strip()
         start_pos = m.end()
         end_pos = matches[i + 1].start() if i + 1 < len(matches) else len(text)
         body = text[start_pos:end_pos].strip()
-        paras = [p.strip() for p in body.splitlines() if p.strip()]
-        if not paras:
-            paras = ["（本章無正文內容）"]
-        chapters.append({"title": title, "paras": paras})
-        
+        chapters.append((title, body))
+
     return chapters
 
-# --- INITIALIZE SESSION STATE ---
+# --- CUSTOM V2 COMPONENTS (BIDIRECTIONAL, SINGLE-FILE) ---
+SIDEBAR_ACTIONS_HTML = """
+<div class="actions-wrap">
+    <button id="sync-page-btn" type="button" class="action-btn primary">💾 儲存目前頁面並同步</button>
+    <button id="add-bm-btn" type="button" class="action-btn secondary">🔖 加入書籤</button>
+</div>
+"""
+
+SIDEBAR_ACTIONS_CSS = """
+:host {
+    display: block;
+    width: 100%;
+    font-family: var(--st-font, -apple-system, BlinkMacSystemFont, "PingFang HK", "Microsoft JhengHei", sans-serif);
+}
+.actions-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    width: 100%;
+    padding: 2px 0;
+}
+.action-btn {
+    width: 100%;
+    min-height: 38px;
+    padding: 0.45rem 0.75rem;
+    border-radius: var(--st-base-radius, 0.5rem);
+    font-family: inherit;
+    font-size: 0.9rem;
+    font-weight: 500;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: opacity 0.15s ease, transform 0.1s ease, border-color 0.15s ease, color 0.15s ease;
+    box-sizing: border-box;
+    user-select: none;
+}
+.action-btn:active {
+    transform: scale(0.98);
+}
+.action-btn.primary {
+    background-color: var(--st-primary-color, #ff4b4b);
+    color: #ffffff;
+    border: 1px solid var(--st-primary-color, #ff4b4b);
+}
+.action-btn.primary:hover {
+    opacity: 0.9;
+}
+.action-btn.secondary {
+    background-color: var(--st-secondary-background-color, rgba(128, 128, 128, 0.12));
+    color: var(--st-text-color, inherit);
+    border: 1px solid rgba(128, 128, 128, 0.35);
+}
+.action-btn.secondary:hover {
+    border-color: var(--st-primary-color, #ff4b4b);
+    color: var(--st-primary-color, #ff4b4b);
+}
+"""
+
+SIDEBAR_ACTIONS_JS = """
+export default function(component) {
+    const { data, parentElement, setTriggerValue } = component;
+    const syncBtn = parentElement.querySelector("#sync-page-btn");
+    const bmBtn = parentElement.querySelector("#add-bm-btn");
+
+    const buildPayload = (actionType) => {
+        const fallback = (data && data.fallback) || {};
+        const live = window.__hongguoReaderState;
+        const useLive = live && live.book === fallback.book && live.chapter_idx === fallback.chapter_idx;
+        const src = useLive ? live : fallback;
+        return {
+            type: actionType,
+            book: fallback.book,
+            chapter_idx: fallback.chapter_idx,
+            chapter_title: src.chapter_title || fallback.chapter_title || "",
+            scroll_pct: typeof src.scroll_pct === "number" ? Number(src.scroll_pct.toFixed(1)) : 0.0,
+            speed: typeof src.speed === "number" ? src.speed : fallback.speed,
+            font_size: typeof src.font_size === "number" ? src.font_size : fallback.font_size,
+            brightness: typeof src.brightness === "number" ? src.brightness : fallback.brightness,
+            theme_idx: typeof src.theme_idx === "number" ? src.theme_idx : fallback.theme_idx,
+            snippet: src.snippet || "",
+            ts: Date.now()
+        };
+    };
+
+    const onSyncClick = () => {
+        setTriggerValue("action", buildPayload("sync"));
+    };
+
+    const onBookmarkClick = () => {
+        setTriggerValue("action", buildPayload("bookmark"));
+    };
+
+    syncBtn.addEventListener("click", onSyncClick);
+    bmBtn.addEventListener("click", onBookmarkClick);
+
+    return () => {
+        syncBtn.removeEventListener("click", onSyncClick);
+        bmBtn.removeEventListener("click", onBookmarkClick);
+    };
+}
+"""
+
+READER_HTML = """
+<div id="reader-shell" class="theme-dark">
+    <div id="brightness-overlay"></div>
+    <div id="tap-toast">⏸ 已暫停滾動</div>
+
+    <div id="top-bar">
+        <div class="ctrl-group">
+            <button id="scroll-toggle-btn" type="button" class="btn">▶️ 自動滾動</button>
+            <div class="stepper-group" title="滾動速度">
+                <span class="ctrl-icon">🚀</span>
+                <button type="button" class="step-btn" id="speed-minus" aria-label="減慢滾動速度">−</button>
+                <input type="range" id="speed-slider" min="1" max="100" value="28">
+                <button type="button" class="step-btn" id="speed-plus" aria-label="加快滾動速度">+</button>
+                <span id="speed-val" class="ctrl-val">28</span>
+            </div>
+        </div>
+
+        <div class="ctrl-group">
+            <div class="stepper-group" title="字體大小">
+                <span class="ctrl-icon">🔠</span>
+                <button type="button" class="step-btn" id="font-minus" aria-label="縮小字體">−</button>
+                <input type="range" id="font-slider" min="16" max="42" value="24">
+                <button type="button" class="step-btn" id="font-plus" aria-label="放大字體">+</button>
+                <span id="font-val" class="ctrl-val">24px</span>
+            </div>
+
+            <div class="stepper-group" title="螢幕亮度">
+                <span class="ctrl-icon">🔆</span>
+                <button type="button" class="step-btn" id="bright-minus" aria-label="降低亮度">−</button>
+                <input type="range" id="bright-slider" min="20" max="100" value="90">
+                <button type="button" class="step-btn" id="bright-plus" aria-label="提高亮度">+</button>
+                <span id="bright-val" class="ctrl-val">90%</span>
+            </div>
+        </div>
+
+        <div class="ctrl-group">
+            <button id="theme-btn" type="button" class="btn secondary">🎨 主題</button>
+            <button id="tts-btn" type="button" class="btn secondary">🎧 朗讀</button>
+        </div>
+    </div>
+
+    <div id="reader-viewport">
+        <div id="chapter-title"></div>
+        <div id="paragraphs-container"></div>
+        <div id="chapter-end-note">— 本章完結 (請從左側欄點擊「下一章 ➡️」) —</div>
+    </div>
+
+    <div id="bottom-ribbon">
+        <span>💡 輕觸螢幕任意位置或按 Space 鍵即可「暫停 / 繼續」滾動</span>
+        <span id="progress-indicator">本章進度: 0.0%</span>
+    </div>
+</div>
+"""
+
+READER_CSS = """
+:host {
+    display: block;
+    width: 100%;
+}
+* {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+}
+#reader-shell {
+    --bg-color: #121212;
+    --text-color: #cfcfcf;
+    --accent-color: #ff6b4a;
+    --bar-bg: rgba(26, 26, 28, 0.96);
+    --highlight-bg: rgba(255, 107, 74, 0.25);
+
+    position: relative;
+    width: 100%;
+    height: calc(100vh - 2.2rem);
+    min-height: 520px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    border-radius: 10px;
+    background-color: var(--bg-color);
+    color: var(--text-color);
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
+    transition: background-color 0.25s ease, color 0.25s ease;
+}
+#reader-shell.theme-day {
+    --bg-color: #f8f9fa;
+    --text-color: #212529;
+    --accent-color: #d9480f;
+    --bar-bg: rgba(255, 255, 255, 0.96);
+    --highlight-bg: rgba(255, 193, 7, 0.35);
+}
+#reader-shell.theme-green {
+    --bg-color: #cce8cf;
+    --text-color: #1b3320;
+    --accent-color: #2b8a3e;
+    --bar-bg: rgba(220, 242, 222, 0.96);
+    --highlight-bg: rgba(43, 138, 62, 0.22);
+}
+#reader-shell.theme-sepia {
+    --bg-color: #f4ecd8;
+    --text-color: #3c2f2f;
+    --accent-color: #b05b3b;
+    --bar-bg: rgba(248, 241, 224, 0.96);
+    --highlight-bg: rgba(176, 91, 59, 0.22);
+}
+#reader-shell.theme-dark {
+    --bg-color: #121212;
+    --text-color: #cfcfcf;
+    --accent-color: #ff6b4a;
+    --bar-bg: rgba(26, 26, 28, 0.96);
+    --highlight-bg: rgba(255, 107, 74, 0.25);
+}
+
+#brightness-overlay {
+    position: absolute;
+    inset: 0;
+    background: #000;
+    opacity: 0.1;
+    pointer-events: none;
+    z-index: 900;
+    transition: opacity 0.1s ease;
+}
+
+#top-bar {
+    flex-shrink: 0;
+    background: var(--bar-bg);
+    backdrop-filter: blur(10px);
+    padding: 10px 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    border-bottom: 1px solid rgba(128, 128, 128, 0.22);
+    z-index: 800;
+    font-size: 13px;
+}
+
+.ctrl-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.stepper-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: rgba(128, 128, 128, 0.12);
+    padding: 3px 8px;
+    border-radius: 20px;
+}
+
+.ctrl-icon {
+    font-size: 14px;
+    line-height: 1;
+}
+
+.ctrl-val {
+    min-width: 34px;
+    text-align: right;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    opacity: 0.92;
+}
+
+.step-btn {
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border-radius: 50%;
+    border: 1px solid rgba(128, 128, 128, 0.35);
+    background: rgba(128, 128, 128, 0.18);
+    color: var(--text-color);
+    font-size: 16px;
+    font-weight: 700;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    user-select: none;
+    transition: background-color 0.15s ease, color 0.15s ease, transform 0.1s ease;
+}
+.step-btn:hover {
+    background: var(--accent-color);
+    color: #fff;
+    border-color: var(--accent-color);
+}
+.step-btn:active {
+    transform: scale(0.9);
+}
+
+.btn {
+    background: var(--accent-color);
+    color: #fff;
+    border: none;
+    border-radius: 20px;
+    padding: 6px 14px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+    user-select: none;
+}
+.btn.secondary {
+    background: rgba(128, 128, 128, 0.22);
+    color: var(--text-color);
+    box-shadow: none;
+}
+.btn:active {
+    transform: scale(0.96);
+}
+
+input[type=range] {
+    width: 72px;
+    accent-color: var(--accent-color);
+    cursor: pointer;
+    margin: 0;
+}
+
+#reader-viewport {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 28px 12% 160px 12%;
+    scroll-behavior: auto;
+    cursor: pointer;
+    user-select: none;
+}
+
+@media (max-width: 768px) {
+    #reader-viewport {
+        padding: 22px 6% 160px 6%;
+    }
+    input[type=range] {
+        width: 58px;
+    }
+}
+
+#chapter-title {
+    font-size: 1.45em;
+    font-weight: 700;
+    margin-bottom: 1.2em;
+    color: var(--accent-color);
+    border-bottom: 1px solid rgba(128, 128, 128, 0.2);
+    padding-bottom: 0.5em;
+}
+
+p.novel-para {
+    font-size: 24px;
+    line-height: 1.85;
+    margin: 0 0 1.15em 0;
+    text-indent: 2em;
+    letter-spacing: 0.03em;
+    border-radius: 6px;
+    padding: 2px 4px;
+    transition: background-color 0.2s;
+}
+
+p.novel-para.speaking-active {
+    background-color: var(--highlight-bg);
+}
+
+#chapter-end-note {
+    text-align: center;
+    padding: 40px 0;
+    opacity: 0.6;
+    font-size: 14px;
+}
+
+#tap-toast {
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    background: rgba(0, 0, 0, 0.78);
+    color: #fff;
+    padding: 14px 26px;
+    border-radius: 30px;
+    font-size: 16px;
+    font-weight: 600;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.25s ease;
+    z-index: 950;
+}
+
+#bottom-ribbon {
+    flex-shrink: 0;
+    background: var(--bar-bg);
+    padding: 6px 18px;
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 10px;
+    border-top: 1px solid rgba(128, 128, 128, 0.18);
+    z-index: 800;
+    opacity: 0.92;
+}
+"""
+
+READER_JS = """
+export default function(component) {
+    const { data, parentElement } = component;
+    const themes = ["theme-dark", "theme-day", "theme-green", "theme-sepia"];
+
+    if (!parentElement.__readerCtrl) {
+        const shell = parentElement.querySelector("#reader-shell");
+        const viewport = parentElement.querySelector("#reader-viewport");
+        const titleEl = parentElement.querySelector("#chapter-title");
+        const container = parentElement.querySelector("#paragraphs-container");
+        const scrollBtn = parentElement.querySelector("#scroll-toggle-btn");
+        const themeBtn = parentElement.querySelector("#theme-btn");
+        const ttsBtn = parentElement.querySelector("#tts-btn");
+        const toast = parentElement.querySelector("#tap-toast");
+        const progLabel = parentElement.querySelector("#progress-indicator");
+        const brightOverlay = parentElement.querySelector("#brightness-overlay");
+
+        const speedSlider = parentElement.querySelector("#speed-slider");
+        const speedVal = parentElement.querySelector("#speed-val");
+        const fontSlider = parentElement.querySelector("#font-slider");
+        const fontVal = parentElement.querySelector("#font-val");
+        const brightSlider = parentElement.querySelector("#bright-slider");
+        const brightVal = parentElement.querySelector("#bright-val");
+
+        const ctrl = {
+            book: "",
+            chapterIdx: 0,
+            chapterTitle: "",
+            chapterKey: null,
+            jumpId: null,
+            prefSig: null,
+            paragraphs: [],
+            scrollSpeed: 28,
+            fontSize: 24,
+            brightness: 90,
+            themeIdx: 0,
+            ttsRate: 1.1,
+            scrollPct: 0.0,
+            isScrolling: false,
+            pixelAccumulator: 0,
+            lastFrameTime: null,
+            rafId: null,
+            isSpeaking: false,
+            toastTimer: null,
+            touchStartY: 0,
+            touchStartX: 0,
+            isDraggingTouch: false,
+            synth: window.speechSynthesis || null,
+        };
+
+        const publishLiveState = () => {
+            const firstIdx = findFirstVisibleParagraph();
+            const rawSnippet = ctrl.paragraphs[firstIdx] || "";
+            const snippet = rawSnippet.slice(0, 28);
+            window.__hongguoReaderState = {
+                book: ctrl.book,
+                chapter_idx: ctrl.chapterIdx,
+                chapter_title: ctrl.chapterTitle,
+                scroll_pct: ctrl.scrollPct,
+                speed: ctrl.scrollSpeed,
+                font_size: ctrl.fontSize,
+                brightness: ctrl.brightness,
+                theme_idx: ctrl.themeIdx,
+                snippet: snippet,
+            };
+        };
+
+        const showToast = (msg) => {
+            toast.textContent = msg;
+            toast.style.opacity = "1";
+            clearTimeout(ctrl.toastTimer);
+            ctrl.toastTimer = setTimeout(() => {
+                toast.style.opacity = "0";
+            }, 950);
+        };
+
+        const findFirstVisibleParagraph = () => {
+            const viewTop = viewport.scrollTop + 40;
+            for (let i = 0; i < ctrl.paragraphs.length; i++) {
+                const el = container.children[i];
+                if (el && (el.offsetTop + el.offsetHeight) > viewTop) {
+                    return i;
+                }
+            }
+            return 0;
+        };
+
+        const updateProgress = () => {
+            const maxScroll = viewport.scrollHeight - viewport.clientHeight;
+            if (maxScroll > 0) {
+                const pct = Math.min(100, Math.max(0, (viewport.scrollTop / maxScroll) * 100));
+                ctrl.scrollPct = Number(pct.toFixed(1));
+            } else {
+                ctrl.scrollPct = 0.0;
+            }
+            progLabel.textContent = "本章進度: " + ctrl.scrollPct.toFixed(1) + "%";
+            publishLiveState();
+        };
+
+        const applySpeed = (val) => {
+            const clamped = Math.min(100, Math.max(1, parseInt(val, 10) || 1));
+            ctrl.scrollSpeed = clamped;
+            speedSlider.value = String(clamped);
+            speedVal.textContent = String(clamped);
+            publishLiveState();
+        };
+
+        const applyFont = (val) => {
+            const clamped = Math.min(42, Math.max(16, parseInt(val, 10) || 24));
+            ctrl.fontSize = clamped;
+            fontSlider.value = String(clamped);
+            fontVal.textContent = clamped + "px";
+            container.querySelectorAll("p.novel-para").forEach((p) => {
+                p.style.fontSize = clamped + "px";
+            });
+            publishLiveState();
+        };
+
+        const applyBrightness = (val) => {
+            const clamped = Math.min(100, Math.max(20, parseInt(val, 10) || 90));
+            ctrl.brightness = clamped;
+            brightSlider.value = String(clamped);
+            brightVal.textContent = clamped + "%";
+            brightOverlay.style.opacity = ((100 - clamped) / 100.0).toFixed(2);
+            publishLiveState();
+        };
+
+        const applyTheme = (idx) => {
+            const safeIdx = ((idx % themes.length) + themes.length) % themes.length;
+            themes.forEach((t) => shell.classList.remove(t));
+            ctrl.themeIdx = safeIdx;
+            shell.classList.add(themes[safeIdx]);
+            publishLiveState();
+        };
+
+        const autoScrollStep = (timestamp) => {
+            if (!ctrl.isScrolling) return;
+            if (!ctrl.lastFrameTime) ctrl.lastFrameTime = timestamp;
+            const deltaMs = timestamp - ctrl.lastFrameTime;
+            ctrl.lastFrameTime = timestamp;
+
+            const pxPerSec = 6 + Math.pow(ctrl.scrollSpeed, 1.35) * 0.42;
+            ctrl.pixelAccumulator += (pxPerSec * deltaMs) / 1000.0;
+
+            if (ctrl.pixelAccumulator >= 1.0) {
+                const step = Math.floor(ctrl.pixelAccumulator);
+                viewport.scrollTop += step;
+                ctrl.pixelAccumulator -= step;
+            }
+
+            if (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 2) {
+                setScrollingState(false, "🎉 已到達本章底部");
+                return;
+            }
+            ctrl.rafId = requestAnimationFrame(autoScrollStep);
+        };
+
+        const setScrollingState = (active, customMsg = null, silent = false) => {
+            ctrl.isScrolling = active;
+            if (ctrl.rafId) {
+                cancelAnimationFrame(ctrl.rafId);
+                ctrl.rafId = null;
+            }
+            if (ctrl.isScrolling) {
+                ctrl.lastFrameTime = null;
+                scrollBtn.textContent = "⏸ 暫停滾動";
+                if (!silent) showToast(customMsg || "▶️ 開始自動滾動");
+                ctrl.rafId = requestAnimationFrame(autoScrollStep);
+            } else {
+                scrollBtn.textContent = "▶️ 自動滾動";
+                if (!silent) showToast(customMsg || "⏸ 已暫停滾動");
+            }
+        };
+
+        const stopTTS = () => {
+            ctrl.isSpeaking = false;
+            if (ctrl.synth) ctrl.synth.cancel();
+            ttsBtn.textContent = "🎧 朗讀";
+            container.querySelectorAll("p.novel-para").forEach((p) => p.classList.remove("speaking-active"));
+        };
+
+        const speakParagraph = (index) => {
+            if (!ctrl.isSpeaking || index >= ctrl.paragraphs.length) {
+                stopTTS();
+                return;
+            }
+            container.querySelectorAll("p.novel-para").forEach((p) => p.classList.remove("speaking-active"));
+            const activeEl = container.children[index];
+            if (activeEl) {
+                activeEl.classList.add("speaking-active");
+                activeEl.scrollIntoView({ behavior: "smooth", block: "center" });
+            }
+
+            const utter = new SpeechSynthesisUtterance(ctrl.paragraphs[index]);
+            const hasChinese = /[\\u4e00-\\u9fa5]/.test(ctrl.paragraphs[index]);
+            utter.lang = hasChinese ? "zh-HK" : "en-US";
+            utter.rate = ctrl.ttsRate;
+
+            utter.onend = () => {
+                if (ctrl.isSpeaking) speakParagraph(index + 1);
+            };
+            utter.onerror = () => {
+                stopTTS();
+            };
+            ctrl.synth.speak(utter);
+        };
+
+        // Press-and-hold helper for +/- buttons
+        const bindStepper = (btn, getVal, delta, applyFn) => {
+            let holdTimer = null;
+            let repeatInterval = null;
+            let didRepeat = false;
+
+            const stopHold = () => {
+                clearTimeout(holdTimer);
+                clearInterval(repeatInterval);
+                holdTimer = null;
+                repeatInterval = null;
+            };
+
+            btn.addEventListener("pointerdown", (e) => {
+                e.stopPropagation();
+                didRepeat = false;
+                holdTimer = setTimeout(() => {
+                    didRepeat = true;
+                    applyFn(getVal() + delta);
+                    repeatInterval = setInterval(() => {
+                        applyFn(getVal() + delta);
+                    }, 85);
+                }, 360);
+            });
+
+            btn.addEventListener("pointerup", (e) => {
+                e.stopPropagation();
+                stopHold();
+            });
+            btn.addEventListener("pointerleave", stopHold);
+            btn.addEventListener("pointercancel", stopHold);
+
+            btn.addEventListener("click", (e) => {
+                e.stopPropagation();
+                if (!didRepeat) {
+                    applyFn(getVal() + delta);
+                }
+                didRepeat = false;
+            });
+        };
+
+        bindStepper(parentElement.querySelector("#speed-minus"), () => ctrl.scrollSpeed, -1, applySpeed);
+        bindStepper(parentElement.querySelector("#speed-plus"), () => ctrl.scrollSpeed, 1, applySpeed);
+        bindStepper(parentElement.querySelector("#font-minus"), () => ctrl.fontSize, -1, applyFont);
+        bindStepper(parentElement.querySelector("#font-plus"), () => ctrl.fontSize, 1, applyFont);
+        bindStepper(parentElement.querySelector("#bright-minus"), () => ctrl.brightness, -5, applyBrightness);
+        bindStepper(parentElement.querySelector("#bright-plus"), () => ctrl.brightness, 5, applyBrightness);
+
+        speedSlider.addEventListener("input", (e) => {
+            e.stopPropagation();
+            applySpeed(e.target.value);
+        });
+        fontSlider.addEventListener("input", (e) => {
+            e.stopPropagation();
+            applyFont(e.target.value);
+        });
+        brightSlider.addEventListener("input", (e) => {
+            e.stopPropagation();
+            applyBrightness(e.target.value);
+        });
+
+        scrollBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            setScrollingState(!ctrl.isScrolling);
+        });
+
+        themeBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            applyTheme(ctrl.themeIdx + 1);
+        });
+
+        ttsBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!ctrl.synth) {
+                alert("您的瀏覽器不支援內建語音朗讀功能");
+                return;
+            }
+            if (ctrl.isSpeaking) {
+                stopTTS();
+                showToast("🔇 已停止語音朗讀");
+            } else {
+                if (ctrl.isScrolling) setScrollingState(false, null, true);
+                ctrl.isSpeaking = true;
+                ttsBtn.textContent = "⏹ 停止朗讀";
+                const startIdx = findFirstVisibleParagraph();
+                showToast("🎧 開始語音朗讀");
+                ctrl.synth.cancel();
+                speakParagraph(startIdx);
+            }
+        });
+
+        viewport.addEventListener("touchstart", (e) => {
+            ctrl.touchStartY = e.touches[0].clientY;
+            ctrl.touchStartX = e.touches[0].clientX;
+            ctrl.isDraggingTouch = false;
+        }, { passive: true });
+
+        viewport.addEventListener("touchmove", (e) => {
+            const dy = Math.abs(e.touches[0].clientY - ctrl.touchStartY);
+            const dx = Math.abs(e.touches[0].clientX - ctrl.touchStartX);
+            if (dy > 10 || dx > 10) {
+                ctrl.isDraggingTouch = true;
+                if (ctrl.isScrolling) {
+                    setScrollingState(false, "⏸ 手動滑動已暫停自動滾動");
+                }
+            }
+        }, { passive: true });
+
+        viewport.addEventListener("click", () => {
+            if (ctrl.isDraggingTouch) return;
+            setScrollingState(!ctrl.isScrolling);
+        });
+
+        viewport.addEventListener("scroll", updateProgress, { passive: true });
+
+        ctrl.syncFromData = (incoming) => {
+            if (!incoming) return;
+            ctrl.book = incoming.book || "";
+            ctrl.chapterIdx = incoming.chapter_idx || 0;
+            ctrl.chapterTitle = incoming.title || "";
+            ctrl.ttsRate = Number(incoming.tts_rate) || 1.1;
+
+            const chapterChanged = incoming.chapter_key !== ctrl.chapterKey;
+            if (chapterChanged) {
+                if (ctrl.isScrolling) setScrollingState(false, null, true);
+                if (ctrl.isSpeaking) stopTTS();
+                ctrl.chapterKey = incoming.chapter_key;
+                ctrl.paragraphs = Array.isArray(incoming.paragraphs) ? incoming.paragraphs : [];
+                titleEl.textContent = ctrl.chapterTitle;
+                container.textContent = "";
+                const frag = document.createDocumentFragment();
+                ctrl.paragraphs.forEach((txt, idx) => {
+                    const p = document.createElement("p");
+                    p.className = "novel-para";
+                    p.id = "para-" + idx;
+                    p.style.fontSize = ctrl.fontSize + "px";
+                    p.textContent = txt;
+                    frag.appendChild(p);
+                });
+                container.appendChild(frag);
+            }
+
+            if (incoming.pref_sig !== ctrl.prefSig) {
+                ctrl.prefSig = incoming.pref_sig;
+                applyTheme(incoming.theme_idx || 0);
+                applySpeed(incoming.speed || 28);
+                applyFont(incoming.font_size || 24);
+                applyBrightness(incoming.brightness || 90);
+            }
+
+            if (incoming.jump_id !== ctrl.jumpId) {
+                ctrl.jumpId = incoming.jump_id;
+                const targetPct = Math.min(100, Math.max(0, Number(incoming.target_scroll_pct) || 0));
+                requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                        const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+                        viewport.scrollTop = (targetPct / 100.0) * maxScroll;
+                        updateProgress();
+                    });
+                });
+            } else {
+                publishLiveState();
+            }
+        };
+
+        ctrl.toggleSpaceScroll = () => {
+            setScrollingState(!ctrl.isScrolling);
+        };
+
+        parentElement.__readerCtrl = ctrl;
+    }
+
+    const ctrl = parentElement.__readerCtrl;
+    ctrl.syncFromData(data);
+
+    const onKeyDown = (e) => {
+        if (e.code !== "Space") return;
+        const target = e.target;
+        const tag = target && target.tagName ? target.tagName.toUpperCase() : "";
+        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || tag === "BUTTON" || (target && target.isContentEditable)) {
+            return;
+        }
+        e.preventDefault();
+        ctrl.toggleSpaceScroll();
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+
+    return () => {
+        window.removeEventListener("keydown", onKeyDown);
+    };
+}
+"""
+
+sidebar_actions_component = st.components.v2.component(
+    "hongguo_sidebar_actions",
+    html=SIDEBAR_ACTIONS_HTML,
+    css=SIDEBAR_ACTIONS_CSS,
+    js=SIDEBAR_ACTIONS_JS,
+)
+
+reader_component = st.components.v2.component(
+    "hongguo_reader",
+    html=READER_HTML,
+    css=READER_CSS,
+    js=READER_JS,
+)
+
+# --- INITIALIZE DATA & SESSION STATE ---
 progress_db = load_progress()
 prefs = progress_db.get("_preferences", {})
+
+# Apply any pending preference updates from top-bar Save & Sync before widgets mount
+if "_pending_prefs" in st.session_state:
+    p = st.session_state.pop("_pending_prefs")
+    st.session_state.pref_theme = THEME_OPTIONS[int(p.get("theme_idx", 0)) % len(THEME_OPTIONS)]
+    st.session_state.pref_speed = int(min(100, max(1, p.get("speed", 28))))
+    st.session_state.pref_font = int(min(42, max(16, p.get("font_size", 24))))
+    st.session_state.pref_bright = int(min(100, max(20, p.get("brightness", 90))))
+
+if "_pending_toast" in st.session_state:
+    st.toast(st.session_state.pop("_pending_toast"))
+
+if "jump_id" not in st.session_state:
+    st.session_state.jump_id = 0
+if "last_action_ts" not in st.session_state:
+    st.session_state.last_action_ts = 0
 
 # Ensure a sample welcome book exists on first launch
 sample_path = os.path.join(BOOKS_DIR, "00_Welcome_Guide.txt")
 if not os.path.exists(sample_path):
-    sample_lines = [
-        "第1章 歡迎使用紅果私人書屋 v3.0 (全觸控無縫滾動版)",
-        "歡迎來到您的專屬雲端電子書閱讀器！",
-        "【v3.0 核心功能指南】",
-        "1. 頂部懸浮控制列：現在頂部控制列完全獨立懸浮在閱讀區上方，您可以直接拖曳滑桿調整「滾動速度、字體大小、亮度」，或點擊「📑 目錄」、「🎨 主題」、「🎧 朗讀」。",
-        "2. 無縫跨章自動滾動：開啟「▶️ 自動滾動」後，系統會在接近章節底部時自動把下一章接在下方（第1章 → 第2章 → 第3章……），永遠不會中途停頓，直到您輕觸螢幕暫停為止！",
-        "3. 速度與背景永久記憶：您調整的滾動速度、字體大小、亮度與背景主題，會即時儲存在瀏覽器中，換章節或重開網頁都不會跳回預設值。",
-        "第2章 跨章無縫接續測試段落",
-        "您現在看到的是第2章的內容！當從第1章往下滾動時，系統已經自動把第2章接在下方，滾動速度、背景顏色與字體大小完全保持不變。",
-        "無論在 iPad、睡房觸控電腦或書房電腦上，只要用手指輕觸文字區域任意位置（或按鍵盤 Space 鍵），即可隨時暫停或繼續滾動。"
-    ]
+    sample_text = """第1章 歡迎使用紅果私人書屋 (Welcome Guide)
+歡迎來到您的專屬雲端電子書閱讀器！
+
+【核心操作指南】
+1. 觸控與點擊暫停：在閱讀區域內，直接用手指輕觸螢幕（iPad 或觸控電腦）或點擊滑鼠，即可立即「開始 / 暫停」自動滾動。您也可以隨時按鍵盤空白鍵（Spacebar）控制。
+2. 跨裝置雲端同步：點擊左側欄的「儲存目前頁面並同步」，即可一鍵將目前閱讀位置與設定同步至所有裝置。
+3. 書籤重溫重點：點擊「加入書籤」即可記錄目前位置，隨時從書籤列表跳轉重溫。
+4. 語音朗讀 (Read Aloud)：點擊上方控制列的「🎧 朗讀」按鈕，系統會調用裝置內建的自然語音逐句朗讀。
+
+第2章 自動滾動與護眼模式測試
+這是一段測試自動滾動與視覺舒適度的示範段落。
+
+您可以透過上方控制列的滑桿與「− / +」按鈕，精細調整：
+・滾動速度（1 至 100）
+・字體大小（16px 至 42px）
+・螢幕亮度調節（20% 至 100%）
+・四大主題背景：日間純白（Day）、夜間深邃黑（Dark）、經典羊皮紙（Sepia）、紅果護眼綠（Eye-Care Green）。
+
+當自動滾動到達本章底部時，您可以直接點擊「下一章」按鈕，繼續享受沉浸式閱讀體驗！"""
     with open(sample_path, "w", encoding="utf-8") as f:
-        f.write("\n\n".join(sample_lines))
+        f.write(sample_text)
 
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
-    st.markdown("### 📖 My Books | 私人書屋")
-    
-    if get_github_config():
-        st.caption("🟢 GitHub 雲端同步已啟用")
-    else:
-        st.caption("🟡 本地模式 (設定 Secrets 即可啟用跨裝置同步)")
+    st.markdown("### 📖 紅果私人書屋")
 
     # 1. Upload New Book
     with st.expander("➕ 上傳新書 (.txt)", expanded=False):
         uploaded_file = st.file_uploader("選擇或拖曳 TXT 檔案", type=["txt"])
         if uploaded_file is not None:
-            save_path = os.path.join(BOOKS_DIR, uploaded_file.name)
-            file_bytes = uploaded_file.getvalue()
-            with open(save_path, "wb") as f:
-                f.write(file_bytes)
-            ok, msg = github_push_file(f"{BOOKS_DIR}/{uploaded_file.name}", file_bytes, f"Add book {uploaded_file.name}")
-            st.success(f"已載入《{uploaded_file.name}》 ({msg})")
-            progress_db["_last_book"] = uploaded_file.name
-            save_progress(progress_db, sync_cloud=True)
-            st.rerun()
+            file_sig = f"{uploaded_file.name}:{uploaded_file.size}"
+            if st.session_state.get("_last_uploaded_sig") != file_sig:
+                st.session_state._last_uploaded_sig = file_sig
+                save_path = os.path.join(BOOKS_DIR, uploaded_file.name)
+                file_bytes = uploaded_file.getvalue()
+                with open(save_path, "wb") as f:
+                    f.write(file_bytes)
+                ok, msg = github_push_file(f"{BOOKS_DIR}/{uploaded_file.name}", file_bytes, f"Add book {uploaded_file.name}")
+                progress_db["_last_book"] = uploaded_file.name
+                ensure_book_entry(progress_db, uploaded_file.name)
+                save_progress(progress_db, sync_cloud=True)
+                st.session_state._pending_toast = f"✅ 已載入《{uploaded_file.name}》 ({msg})"
+                st.rerun()
 
     # 2. Select Book from Library
     available_books = sorted([f for f in os.listdir(BOOKS_DIR) if f.endswith(".txt")])
@@ -246,911 +1106,246 @@ with st.sidebar:
 
     # 3. Language Conversion Toggle (Simplified <-> Traditional)
     trad_toggle = st.toggle("繁體中文顯示 (簡轉繁)", value=prefs.get("trad_chinese", True))
-    if trad_toggle != prefs.get("trad_chinese", True):
-        prefs["trad_chinese"] = trad_toggle
-        progress_db["_preferences"] = prefs
-        save_progress(progress_db, sync_cloud=False)
 
     # Parse Chapters
     chapters = parse_novel_chapters(selected_book, convert_to_trad=trad_toggle)
-    chapter_titles = [c["title"] for c in chapters]
+    chapter_titles = [c[0] for c in chapters]
 
     # Load saved chapter & scroll ratio for this specific book
-    book_state = progress_db.get(selected_book, {"chapter_idx": 0, "scroll_pct": 0.0})
-    saved_chap_idx = min(book_state.get("chapter_idx", 0), max(0, len(chapters) - 1))
+    book_state = ensure_book_entry(progress_db, selected_book)
+    saved_chap_idx = min(max(0, int(book_state.get("chapter_idx", 0))), len(chapters) - 1)
 
     if "current_book" not in st.session_state or st.session_state.current_book != selected_book:
         st.session_state.current_book = selected_book
         st.session_state.chapter_idx = saved_chap_idx
-        st.session_state.scroll_pct = book_state.get("scroll_pct", 0.0)
-        progress_db["_last_book"] = selected_book
-        save_progress(progress_db, sync_cloud=False)
+        st.session_state.scroll_pct = float(book_state.get("scroll_pct", 0.0))
+        st.session_state.jump_id += 1
+        st.session_state.chap_selector = saved_chap_idx
 
-    st.divider()
-    st.markdown("#### ☁️ 跨裝置雲端書籤")
-    st.caption("在同一部裝置上，您的章節、滾動位置、速度與背景主題會**每秒自動記憶**。若要換去另一部電腦或 iPad 接續看，請在下方同步章節：")
-    
-    sync_chap_idx = st.selectbox(
-        "📑 選擇要同步到雲端的章節",
+    # Apply pending chapter or bookmark jump before selectbox renders
+    if "_pending_jump" in st.session_state:
+        jmp = st.session_state.pop("_pending_jump")
+        st.session_state.chapter_idx = min(max(0, int(jmp["chapter_idx"])), len(chapters) - 1)
+        st.session_state.scroll_pct = float(jmp["scroll_pct"])
+        st.session_state.jump_id += 1
+        st.session_state.chap_selector = st.session_state.chapter_idx
+
+    # Clamp bounds only (do not clobber user's new dropdown selection)
+    st.session_state.chapter_idx = min(max(0, int(st.session_state.chapter_idx)), len(chapters) - 1)
+    if "chap_selector" not in st.session_state or not (0 <= int(st.session_state.chap_selector) < len(chapters)):
+        st.session_state.chap_selector = st.session_state.chapter_idx
+
+    selected_chap_idx = st.selectbox(
+        "📑 章節跳轉",
         range(len(chapter_titles)),
-        format_func=lambda i: f"({i+1}/{len(chapter_titles)}) {chapter_titles[i]}",
-        index=st.session_state.chapter_idx
+        format_func=lambda i: chapter_titles[i],
+        key="chap_selector"
     )
-    sync_pct = st.number_input(
-        "本章進度 (%)",
-        min_value=0.0, max_value=100.0,
-        value=float(round(st.session_state.scroll_pct, 1)),
-        step=5.0
-    )
-    if st.button("💾 儲存並同步雲端書籤", type="primary", use_container_width=True):
-        st.session_state.chapter_idx = sync_chap_idx
-        st.session_state.scroll_pct = sync_pct
+    if selected_chap_idx != st.session_state.chapter_idx:
+        st.session_state.chapter_idx = selected_chap_idx
+        st.session_state.scroll_pct = 0.0
+        st.session_state.jump_id += 1
+        entry = ensure_book_entry(progress_db, selected_book)
+        entry["chapter_idx"] = selected_chap_idx
+        entry["scroll_pct"] = 0.0
         progress_db["_last_book"] = selected_book
-        progress_db[selected_book] = {
-            "chapter_idx": sync_chap_idx,
-            "scroll_pct": sync_pct
-        }
-        ok, msg = save_progress(progress_db, sync_cloud=True)
-        st.toast(f"✅ 已同步至 GitHub 雲端！({msg})")
+        save_progress(progress_db, sync_cloud=True)
         st.rerun()
 
-# --- CRITICAL CSS FIX: PREVENT STREAMLIT HEADER FROM BLOCKING TOP BAR CLICKS ---
+    # Chapter Navigation Buttons
+    col_prev, col_next = st.columns(2)
+    with col_prev:
+        if st.button("⬅️ 上一章", use_container_width=True, disabled=(st.session_state.chapter_idx <= 0)):
+            target_chap = st.session_state.chapter_idx - 1
+            entry = ensure_book_entry(progress_db, selected_book)
+            entry["chapter_idx"] = target_chap
+            entry["scroll_pct"] = 0.0
+            progress_db["_last_book"] = selected_book
+            save_progress(progress_db, sync_cloud=True)
+            st.session_state._pending_jump = {"chapter_idx": target_chap, "scroll_pct": 0.0}
+            st.rerun()
+    with col_next:
+        if st.button("下一章 ➡️", use_container_width=True, disabled=(st.session_state.chapter_idx >= len(chapters) - 1)):
+            target_chap = st.session_state.chapter_idx + 1
+            entry = ensure_book_entry(progress_db, selected_book)
+            entry["chapter_idx"] = target_chap
+            entry["scroll_pct"] = 0.0
+            progress_db["_last_book"] = selected_book
+            save_progress(progress_db, sync_cloud=True)
+            st.session_state._pending_jump = {"chapter_idx": target_chap, "scroll_pct": 0.0}
+            st.rerun()
+
+    st.divider()
+
+    # 4. One-Click Save Current Page & Sync + Add Bookmark (No descriptions)
+    current_title = chapters[st.session_state.chapter_idx][0]
+
+    # Initialize preference session keys if needed
+    if "pref_theme" not in st.session_state:
+        st.session_state.pref_theme = THEME_OPTIONS[int(prefs.get("theme_idx", 0)) % len(THEME_OPTIONS)]
+    if "pref_speed" not in st.session_state:
+        st.session_state.pref_speed = int(prefs.get("speed", 28))
+    if "pref_font" not in st.session_state:
+        st.session_state.pref_font = int(prefs.get("font_size", 24))
+    if "pref_bright" not in st.session_state:
+        st.session_state.pref_bright = int(prefs.get("brightness", 90))
+    if "pref_tts_rate" not in st.session_state:
+        st.session_state.pref_tts_rate = float(prefs.get("tts_rate", 1.1))
+
+    action_res = sidebar_actions_component(
+        key="sidebar_sync_actions",
+        data={
+            "fallback": {
+                "book": selected_book,
+                "chapter_idx": st.session_state.chapter_idx,
+                "chapter_title": current_title,
+                "scroll_pct": float(st.session_state.scroll_pct),
+                "speed": int(st.session_state.pref_speed),
+                "font_size": int(st.session_state.pref_font),
+                "brightness": int(st.session_state.pref_bright),
+                "theme_idx": THEME_OPTIONS.index(st.session_state.pref_theme),
+                "snippet": "",
+            }
+        },
+        on_action_change=lambda: None,
+    )
+
+    action_payload = action_res.action if action_res else None
+    if isinstance(action_payload, dict):
+        act_ts = int(action_payload.get("ts", 0))
+        if act_ts > st.session_state.last_action_ts:
+            st.session_state.last_action_ts = act_ts
+            act_type = action_payload.get("type")
+            live_pct = round(float(action_payload.get("scroll_pct", 0.0)), 1)
+            live_chap = min(max(0, int(action_payload.get("chapter_idx", st.session_state.chapter_idx))), len(chapters) - 1)
+
+            if act_type == "sync":
+                live_speed = int(min(100, max(1, action_payload.get("speed", st.session_state.pref_speed))))
+                live_font = int(min(42, max(16, action_payload.get("font_size", st.session_state.pref_font))))
+                live_bright = int(min(100, max(20, action_payload.get("brightness", st.session_state.pref_bright))))
+                live_theme_idx = int(action_payload.get("theme_idx", THEME_OPTIONS.index(st.session_state.pref_theme))) % len(THEME_OPTIONS)
+
+                entry = ensure_book_entry(progress_db, selected_book)
+                entry["chapter_idx"] = live_chap
+                entry["scroll_pct"] = live_pct
+                progress_db["_last_book"] = selected_book
+                progress_db["_preferences"] = {
+                    "trad_chinese": trad_toggle,
+                    "theme_idx": live_theme_idx,
+                    "speed": live_speed,
+                    "font_size": live_font,
+                    "brightness": live_bright,
+                    "tts_rate": float(st.session_state.pref_tts_rate)
+                }
+                ok, msg = save_progress(progress_db, sync_cloud=True)
+                st.session_state.scroll_pct = live_pct
+                st.session_state._pending_prefs = {
+                    "theme_idx": live_theme_idx,
+                    "speed": live_speed,
+                    "font_size": live_font,
+                    "brightness": live_bright,
+                }
+                short_title = chapters[live_chap][0][:18]
+                st.session_state._pending_toast = f"✅ 已同步：{short_title} ({live_pct:.1f}%) · {msg}"
+                st.rerun()
+
+            elif act_type == "bookmark":
+                entry = ensure_book_entry(progress_db, selected_book)
+                bm_title = chapters[live_chap][0]
+                is_dup = any(
+                    int(b.get("chapter_idx", -1)) == live_chap and abs(float(b.get("scroll_pct", -999)) - live_pct) < 0.2
+                    for b in entry["bookmarks"]
+                )
+                if is_dup:
+                    st.toast(f"🔖 此位置已有書籤 ({live_pct:.1f}%)")
+                else:
+                    bm_item = {
+                        "id": str(int(time.time() * 1000)),
+                        "chapter_idx": live_chap,
+                        "chapter_title": bm_title,
+                        "scroll_pct": live_pct,
+                        "snippet": str(action_payload.get("snippet", "")).strip(),
+                    }
+                    entry["bookmarks"].insert(0, bm_item)
+                    save_progress(progress_db, sync_cloud=True)
+                    st.toast(f"🔖 已加入書籤：{bm_title[:18]} ({live_pct:.1f}%)")
+
+    # 5. Saved Bookmarks List
+    bookmarks = ensure_book_entry(progress_db, selected_book)["bookmarks"]
+    with st.expander(f"🔖 書籤 ({len(bookmarks)})", expanded=len(bookmarks) > 0):
+        if not bookmarks:
+            st.caption("尚無書籤")
+        else:
+            for idx_bm, bm in enumerate(bookmarks):
+                bm_id = bm.get("id", str(idx_bm))
+                bm_chap = min(max(0, int(bm.get("chapter_idx", 0))), len(chapters) - 1)
+                bm_pct = float(bm.get("scroll_pct", 0.0))
+                bm_title = bm.get("chapter_title") or chapters[bm_chap][0]
+                short_lbl = bm_title if len(bm_title) <= 16 else bm_title[:16] + "…"
+                snippet = bm.get("snippet", "")
+                tip = f"{bm_title} ({bm_pct:.1f}%)" + (f"\n「{snippet}…」" if snippet else "")
+
+                col_bm, col_del = st.columns([5, 1])
+                with col_bm:
+                    if st.button(f"🔖 {short_lbl} · {bm_pct:.1f}%", key=f"bm_go_{bm_id}", help=tip, use_container_width=True):
+                        st.session_state._pending_jump = {
+                            "chapter_idx": bm_chap,
+                            "scroll_pct": bm_pct,
+                        }
+                        st.rerun()
+                with col_del:
+                    if st.button("✕", key=f"bm_del_{bm_id}", help="刪除書籤", use_container_width=True):
+                        entry = ensure_book_entry(progress_db, selected_book)
+                        entry["bookmarks"] = [b for b in entry["bookmarks"] if b.get("id") != bm_id]
+                        save_progress(progress_db, sync_cloud=True)
+                        st.rerun()
+
+    st.divider()
+    st.markdown("#### ⚙️ 預設閱讀偏好")
+    theme_choice = st.selectbox("🎨 背景主題", THEME_OPTIONS, key="pref_theme")
+    default_speed = st.slider("🚀 預設滾動速度", 1, 100, key="pref_speed")
+    default_font = st.slider("🔠 預設字體大小 (px)", 16, 42, key="pref_font")
+    default_bright = st.slider("🔆 預設螢幕亮度 (%)", 20, 100, key="pref_bright")
+    default_tts_rate = st.slider("🗣️ 語音朗讀語速", 0.5, 2.0, step=0.1, key="pref_tts_rate")
+
+# --- PREPARE CHAPTER DATA ---
+current_title, current_body = chapters[st.session_state.chapter_idx]
+paragraphs = [p.strip() for p in current_body.splitlines() if p.strip()]
+initial_theme_idx = THEME_OPTIONS.index(theme_choice)
+
+# Trim Streamlit default padding while keeping sidebar expand button accessible
 st.markdown("""
 <style>
-    /* Place the reader container just below the top-left sidebar toggle button & lock outer scroll */
     .block-container {
-        padding-top: 2.6rem !important;
+        padding-top: 0.8rem !important;
         padding-bottom: 0rem !important;
-        padding-left: 0.4rem !important;
-        padding-right: 0.4rem !important;
         max-width: 100% !important;
     }
-    /* Restrict Streamlit's header to ONLY the top-left 60px corner so it NEVER covers the reader's top bar */
     header[data-testid="stHeader"] {
         background: transparent !important;
-        width: 60px !important;
-        max-width: 60px !important;
-        right: auto !important;
-        height: 2.5rem !important;
-        pointer-events: none !important;
+        height: 2.2rem !important;
     }
-    .stAppToolbar, [data-testid="stToolbar"] {
-        width: 60px !important;
-        max-width: 60px !important;
-        right: auto !important;
-        background: transparent !important;
-        pointer-events: none !important;
-    }
-    /* Hide right-side Streamlit toolbar clutter */
-    .stAppDeployButton, [data-testid="stToolbarActions"], [data-testid="stStatusWidget"], [data-testid="stDecoration"] {
-        display: none !important;
-    }
-    /* Make ONLY the sidebar expand/collapse button clickable and clearly visible */
-    [data-testid="collapsedControl"],
-    [data-testid="stSidebarCollapsedControl"],
-    header[data-testid="stHeader"] button {
-        pointer-events: auto !important;
-        background-color: #ff6b4a !important;
-        color: #ffffff !important;
-        border-radius: 0 20px 20px 0 !important;
-        padding: 4px 10px !important;
-        top: 4px !important;
-        left: 0px !important;
-        z-index: 999999 !important;
-        box-shadow: 0 2px 8px rgba(0,0,0,0.3) !important;
-    }
-    [data-testid="collapsedControl"] svg,
-    [data-testid="stSidebarCollapsedControl"] svg,
-    header[data-testid="stHeader"] button svg {
-        fill: #ffffff !important;
-        stroke: #ffffff !important;
-    }
-    /* Size the reader iframe dynamically to fit any iPad or PC screen without outer page scrolling */
-    iframe {
-        height: calc(100dvh - 2.9rem) !important;
-        min-height: 480px !important;
-        border: none !important;
+    [data-testid="stToolbar"] {
+        visibility: hidden !important;
     }
 </style>
 """, unsafe_allow_html=True)
 
-# Base64-encode chapters JSON so special characters/quotes in any TXT file can never break JS
-chapters_b64 = base64.b64encode(json.dumps(chapters, ensure_ascii=False).encode("utf-8")).decode("ascii")
-book_name_b64 = base64.b64encode(selected_book.encode("utf-8")).decode("ascii")
-
-default_speed = int(prefs.get("speed", 28))
-default_font = int(prefs.get("font_size", 24))
-default_bright = int(prefs.get("brightness", 90))
-default_tts_rate = float(prefs.get("tts_rate", 1.1))
-
-# --- INTERACTIVE HONGGUO READER CANVAS ---
-reader_html = f"""
-<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-<style>
-    :root {{
-        --bg-color: #121212;
-        --text-color: #cfcfcf;
-        --accent-color: #ff6b4a;
-        --bar-bg: rgba(26, 26, 28, 0.98);
-        --highlight-bg: rgba(255, 107, 74, 0.25);
-        --drawer-bg: #1e1e20;
-    }}
-    body.theme-day {{
-        --bg-color: #f8f9fa;
-        --text-color: #212529;
-        --accent-color: #d9480f;
-        --bar-bg: rgba(255, 255, 255, 0.98);
-        --highlight-bg: rgba(255, 193, 7, 0.35);
-        --drawer-bg: #ffffff;
-    }}
-    body.theme-green {{
-        --bg-color: #cce8cf;
-        --text-color: #1b3320;
-        --accent-color: #2b8a3e;
-        --bar-bg: rgba(220, 242, 222, 0.98);
-        --highlight-bg: rgba(43, 138, 62, 0.22);
-        --drawer-bg: #daf0dc;
-    }}
-    body.theme-sepia {{
-        --bg-color: #f4ecd8;
-        --text-color: #3c2f2f;
-        --accent-color: #b05b3b;
-        --bar-bg: rgba(248, 241, 224, 0.98);
-        --highlight-bg: rgba(176, 91, 59, 0.22);
-        --drawer-bg: #efe4c8;
-    }}
-    body.theme-dark {{
-        --bg-color: #121212;
-        --text-color: #cfcfcf;
-        --accent-color: #ff6b4a;
-        --bar-bg: rgba(26, 26, 28, 0.98);
-        --highlight-bg: rgba(255, 107, 74, 0.25);
-        --drawer-bg: #1e1e20;
-    }}
-
-    * {{
-        box-sizing: border-box;
-        -webkit-tap-highlight-color: transparent;
-    }}
-
-    html, body {{
-        height: 100%;
-        width: 100%;
-        margin: 0;
-        padding: 0;
-        background-color: var(--bg-color);
-        color: var(--text-color);
-        font-family: -apple-system, BlinkMacSystemFont, "PingFang HK", "Microsoft JhengHei", "Noto Sans TC", sans-serif;
-        transition: background-color 0.2s ease, color 0.2s ease;
-        overflow: hidden;
-        position: relative;
-    }}
-
-    /* Brightness Dimmer Overlay */
-    #brightness-overlay {{
-        position: fixed;
-        top: 0; left: 0; right: 0; bottom: 0;
-        background: #000;
-        opacity: 0.1;
-        pointer-events: none;
-        z-index: 900;
-        transition: opacity 0.1s ease;
-    }}
-
-    /* Pinned Floating Top Control Bar */
-    #top-bar {{
-        position: fixed;
-        top: 0; left: 0; right: 0;
-        min-height: 54px;
-        background: var(--bar-bg);
-        padding: 8px 16px;
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        justify-content: space-between;
-        gap: 10px;
-        border-bottom: 1px solid rgba(128,128,128,0.25);
-        z-index: 1000;
-        font-size: 13px;
-        box-shadow: 0 2px 10px rgba(0,0,0,0.15);
-    }}
-
-    .ctrl-group {{
-        display: flex;
-        align-items: center;
-        gap: 8px;
-    }}
-
-    .btn {{
-        background: var(--accent-color);
-        color: #fff;
-        border: none;
-        border-radius: 20px;
-        padding: 7px 14px;
-        font-size: 13px;
-        font-weight: 600;
-        cursor: pointer;
-        display: inline-flex;
-        align-items: center;
-        gap: 5px;
-        box-shadow: 0 2px 6px rgba(0,0,0,0.18);
-        white-space: nowrap;
-        touch-action: manipulation;
-    }}
-    .btn.secondary {{
-        background: rgba(128,128,128,0.24);
-        color: var(--text-color);
-        box-shadow: none;
-    }}
-    .btn:active {{
-        transform: scale(0.95);
-    }}
-
-    input[type=range] {{
-        width: 90px;
-        height: 24px;
-        accent-color: var(--accent-color);
-        cursor: pointer;
-        touch-action: pan-y;
-    }}
-
-    /* Built-in Floating Chapter Drawer (目錄) */
-    #toc-drawer {{
-        position: fixed;
-        top: 58px;
-        right: 16px;
-        width: 340px;
-        max-width: 92vw;
-        max-height: 72vh;
-        background: var(--drawer-bg);
-        color: var(--text-color);
-        border: 1px solid rgba(128,128,128,0.35);
-        border-radius: 12px;
-        box-shadow: 0 12px 32px rgba(0,0,0,0.5);
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-        z-index: 1100;
-        display: none;
-        padding: 10px;
-    }}
-    .toc-header {{
-        font-weight: 700;
-        font-size: 14px;
-        padding: 6px 10px 10px 10px;
-        border-bottom: 1px solid rgba(128,128,128,0.2);
-        margin-bottom: 6px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-    }}
-    .toc-item {{
-        padding: 10px 12px;
-        border-radius: 8px;
-        cursor: pointer;
-        font-size: 14px;
-        border-bottom: 1px solid rgba(128,128,128,0.1);
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }}
-    .toc-item:hover, .toc-item.active-chap {{
-        background: var(--highlight-bg);
-        color: var(--accent-color);
-        font-weight: 700;
-    }}
-
-    /* Scrollable Reading Viewport Anchored Between Top Bar and Bottom Ribbon */
-    #reader-viewport {{
-        position: absolute;
-        top: 54px;
-        bottom: 32px;
-        left: 0;
-        right: 0;
-        overflow-y: auto;
-        -webkit-overflow-scrolling: touch;
-        padding: 28px 12% 160px 12%;
-        scroll-behavior: auto;
-        cursor: pointer;
-        user-select: none;
-    }}
-
-    @media (max-width: 768px) {{
-        #top-bar {{
-            padding: 6px 10px;
-            min-height: 82px;
-        }}
-        #reader-viewport {{
-            top: 82px;
-            padding: 20px 6% 160px 6%;
-        }}
-        #toc-drawer {{
-            top: 86px;
-        }}
-    }}
-
-    .chapter-block {{
-        margin-bottom: 50px;
-        padding-bottom: 20px;
-        border-bottom: 1px dashed rgba(128,128,128,0.25);
-    }}
-
-    .chapter-heading {{
-        font-size: 1.45em;
-        font-weight: 700;
-        margin: 0.6em 0 1.1em 0;
-        color: var(--accent-color);
-        border-left: 4px solid var(--accent-color);
-        padding-left: 12px;
-    }}
-
-    p.novel-para {{
-        font-size: {default_font}px;
-        line-height: 1.85;
-        margin: 0 0 1.15em 0;
-        text-indent: 2em;
-        letter-spacing: 0.03em;
-        border-radius: 6px;
-        padding: 2px 4px;
-        transition: background-color 0.2s;
-    }}
-
-    p.novel-para.speaking-active {{
-        background-color: var(--highlight-bg);
-    }}
-
-    /* Center Toast Indicator */
-    #tap-toast {{
-        position: fixed;
-        top: 50%;
-        left: 50%;
-        transform: translate(-50%, -50%);
-        background: rgba(0, 0, 0, 0.82);
-        color: #fff;
-        padding: 14px 26px;
-        border-radius: 30px;
-        font-size: 16px;
-        font-weight: 600;
-        pointer-events: none;
-        opacity: 0;
-        transition: opacity 0.25s ease;
-        z-index: 1200;
-    }}
-
-    /* Pinned Bottom Status Ribbon */
-    #bottom-ribbon {{
-        position: fixed;
-        bottom: 0; left: 0; right: 0;
-        height: 32px;
-        background: var(--bar-bg);
-        padding: 0 18px;
-        font-size: 12px;
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        border-top: 1px solid rgba(128,128,128,0.2);
-        z-index: 1000;
-    }}
-</style>
-</head>
-<body class="theme-dark">
-
-<div id="brightness-overlay"></div>
-<div id="tap-toast">⏸ 已暫停滾動</div>
-
-<!-- Top Floating Hongguo Toolbar -->
-<div id="top-bar">
-    <div class="ctrl-group">
-        <button id="scroll-toggle-btn" type="button" class="btn">▶️ 自動滾動</button>
-        <span title="滾動速度">🚀</span>
-        <input type="range" id="speed-slider" min="1" max="100" value="{default_speed}">
-        <span id="speed-val" style="min-width:24px; font-weight:700;">{default_speed}</span>
-    </div>
-
-    <div class="ctrl-group">
-        <span title="字體大小">🔠</span>
-        <input type="range" id="font-slider" min="16" max="42" value="{default_font}">
-        <span id="font-val" style="min-width:32px;">{default_font}px</span>
-        <span title="螢幕亮度">🔆</span>
-        <input type="range" id="bright-slider" min="20" max="100" value="{default_bright}">
-    </div>
-
-    <div class="ctrl-group">
-        <button id="toc-btn" type="button" class="btn secondary">📑 目錄</button>
-        <button id="theme-btn" type="button" class="btn secondary">🎨 主題</button>
-        <button id="tts-btn" type="button" class="btn secondary">🎧 朗讀</button>
-    </div>
-</div>
-
-<!-- Floating Slide-Down Table of Contents Drawer -->
-<div id="toc-drawer">
-    <div class="toc-header">
-        <span>📑 章節目錄 (點擊跳轉)</span>
-        <span id="toc-close-btn" style="cursor:pointer; padding:2px 8px;">✖</span>
-    </div>
-    <div id="toc-list"></div>
-</div>
-
-<!-- Main Touch-to-Pause Reading Area -->
-<div id="reader-viewport">
-    <div id="chapters-stream"></div>
-    <div id="end-banner" style="text-align:center; padding: 40px 0; opacity: 0.65; font-size: 15px; display:none;">
-        🎉 全書已閱讀完畢！
-    </div>
-</div>
-
-<!-- Bottom Progress Ribbon -->
-<div id="bottom-ribbon">
-    <span id="chap-status-label">載入中...</span>
-    <span id="progress-indicator">進度: 0.0%</span>
-</div>
-
-<script>
-    // Safely decode Base64 UTF-8 data from Python
-    function decodeB64Utf8(b64Str) {{
-        const binStr = atob(b64Str);
-        const bytes = new Uint8Array(binStr.length);
-        for (let i = 0; i < binStr.length; i++) {{
-            bytes[i] = binStr.charCodeAt(i);
-        }}
-        return new TextDecoder("utf-8").decode(bytes);
-    }}
-
-    const allChapters = JSON.parse(decodeB64Utf8("{chapters_b64}"));
-    const bookName = decodeB64Utf8("{book_name_b64}");
-    const bookStateKey = "hongguo_v3_state_" + bookName;
-    const prefsKey = "hongguo_v3_prefs";
-
-    const cloudInitChap = {int(st.session_state.chapter_idx)};
-    const cloudInitPct = {float(st.session_state.scroll_pct)};
-
-    const topBar = document.getElementById("top-bar");
-    const streamContainer = document.getElementById("chapters-stream");
-    const viewport = document.getElementById("reader-viewport");
-    const scrollBtn = document.getElementById("scroll-toggle-btn");
-    const speedSlider = document.getElementById("speed-slider");
-    const fontSlider = document.getElementById("font-slider");
-    const brightSlider = document.getElementById("bright-slider");
-    const tocBtn = document.getElementById("toc-btn");
-    const themeBtn = document.getElementById("theme-btn");
-    const ttsBtn = document.getElementById("tts-btn");
-    const toast = document.getElementById("tap-toast");
-    const chapLabel = document.getElementById("chap-status-label");
-    const progLabel = document.getElementById("progress-indicator");
-    const tocDrawer = document.getElementById("toc-drawer");
-    const tocList = document.getElementById("toc-list");
-    const tocCloseBtn = document.getElementById("toc-close-btn");
-    const endBanner = document.getElementById("end-banner");
-
-    // Prevent any touches/clicks on topBar or tocDrawer from bubbling to viewport
-    topBar.addEventListener("click", (e) => e.stopPropagation());
-    topBar.addEventListener("touchstart", (e) => e.stopPropagation(), {{passive: true}});
-    tocDrawer.addEventListener("click", (e) => e.stopPropagation());
-    tocDrawer.addEventListener("touchstart", (e) => e.stopPropagation(), {{passive: true}});
-
-    // --- 1. PERSISTENT USER PREFERENCES ---
-    const themes = ["theme-dark", "theme-day", "theme-green", "theme-sepia"];
-    let userPrefs = {{
-        speed: {default_speed},
-        fontSize: {default_font},
-        brightness: {default_bright},
-        themeIdx: 0,
-        ttsRate: {default_tts_rate}
-    }};
-
-    try {{
-        const savedPrefs = localStorage.getItem(prefsKey);
-        if (savedPrefs) {{
-            userPrefs = Object.assign(userPrefs, JSON.parse(savedPrefs));
-        }}
-    }} catch (e) {{}}
-
-    function savePrefs() {{
-        try {{
-            localStorage.setItem(prefsKey, JSON.stringify(userPrefs));
-        }} catch (e) {{}}
-    }}
-
-    function applyPrefsToUI() {{
-        speedSlider.value = userPrefs.speed;
-        document.getElementById("speed-val").textContent = userPrefs.speed;
-        fontSlider.value = userPrefs.fontSize;
-        document.getElementById("font-val").textContent = userPrefs.fontSize + "px";
-        brightSlider.value = userPrefs.brightness;
-        document.getElementById("brightness-overlay").style.opacity = ((100 - userPrefs.brightness) / 100.0).toFixed(2);
-
-        themes.forEach(t => document.body.classList.remove(t));
-        const activeTheme = themes[userPrefs.themeIdx % themes.length] || "theme-dark";
-        document.body.classList.add(activeTheme);
-
-        document.querySelectorAll("p.novel-para").forEach(p => {{
-            p.style.fontSize = userPrefs.fontSize + "px";
-        }});
-    }}
-
-    // --- 2. CONTINUOUS INFINITE CHAPTER STREAM ENGINE ---
-    let minLoadedChap = 0;
-    let maxLoadedChap = -1;
-    let activeChapIdx = 0;
-    let isAppending = false;
-
-    function createChapterElement(chapIdx) {{
-        const ch = allChapters[chapIdx];
-        const block = document.createElement("div");
-        block.className = "chapter-block";
-        block.id = "chap-block-" + chapIdx;
-        block.dataset.chapIdx = chapIdx;
-
-        const h = document.createElement("div");
-        h.className = "chapter-heading";
-        h.textContent = ch.title;
-        block.appendChild(h);
-
-        ch.paras.forEach((txt, pIdx) => {{
-            const p = document.createElement("p");
-            p.className = "novel-para";
-            p.id = `para-${{chapIdx}}-${{pIdx}}`;
-            p.dataset.chapIdx = chapIdx;
-            p.dataset.paraIdx = pIdx;
-            p.style.fontSize = userPrefs.fontSize + "px";
-            p.textContent = txt;
-            block.appendChild(p);
-        }});
-        return block;
-    }}
-
-    function appendNextChapterIfNeeded() {{
-        if (isAppending) return;
-        if (maxLoadedChap >= allChapters.length - 1) {{
-            endBanner.style.display = "block";
-            return;
-        }}
-        const distToBottom = viewport.scrollHeight - (viewport.scrollTop + viewport.clientHeight);
-        if (distToBottom < 1400) {{
-            isAppending = true;
-            maxLoadedChap += 1;
-            const nextBlock = createChapterElement(maxLoadedChap);
-            streamContainer.appendChild(nextBlock);
-            isAppending = false;
-            if (viewport.scrollHeight - (viewport.scrollTop + viewport.clientHeight) < 900 && maxLoadedChap < allChapters.length - 1) {{
-                appendNextChapterIfNeeded();
-            }}
-        }}
-    }}
-
-    function loadStartingFromChapter(startChapIdx, initialPct = 0.0) {{
-        streamContainer.innerHTML = "";
-        endBanner.style.display = "none";
-        minLoadedChap = startChapIdx;
-        maxLoadedChap = startChapIdx - 1;
-        activeChapIdx = startChapIdx;
-
-        const countToRender = Math.min(2, allChapters.length - startChapIdx);
-        for (let i = 0; i < countToRender; i++) {{
-            maxLoadedChap += 1;
-            streamContainer.appendChild(createChapterElement(maxLoadedChap));
-        }}
-        if (maxLoadedChap >= allChapters.length - 1) {{
-            endBanner.style.display = "block";
-        }}
-
-        setTimeout(() => {{
-            const firstBlock = document.getElementById("chap-block-" + startChapIdx);
-            if (firstBlock && initialPct > 0) {{
-                viewport.scrollTop = firstBlock.offsetTop + (firstBlock.offsetHeight * (initialPct / 100.0));
-            }} else {{
-                viewport.scrollTop = 0;
-            }}
-            updateReadingProgress();
-        }}, 50);
-    }}
-
-    // Build Floating TOC Drawer Items
-    function buildTocDrawer() {{
-        tocList.innerHTML = "";
-        allChapters.forEach((ch, idx) => {{
-            const item = document.createElement("div");
-            item.className = "toc-item" + (idx === activeChapIdx ? " active-chap" : "");
-            item.id = "toc-item-" + idx;
-            item.textContent = `${{idx + 1}}. ${{ch.title}}`;
-            item.addEventListener("click", (e) => {{
-                e.stopPropagation();
-                tocDrawer.style.display = "none";
-                loadStartingFromChapter(idx, 0.0);
-                showToast(`📑 已跳轉至：${{ch.title}}`);
-            }});
-            tocList.appendChild(item);
-        }});
-    }}
-
-    function toggleTocDrawer() {{
-        if (tocDrawer.style.display === "block") {{
-            tocDrawer.style.display = "none";
-        }} else {{
-            document.querySelectorAll(".toc-item").forEach(el => el.classList.remove("active-chap"));
-            const activeItem = document.getElementById("toc-item-" + activeChapIdx);
-            if (activeItem) activeItem.classList.add("active-chap");
-            tocDrawer.style.display = "block";
-            if (activeItem) activeItem.scrollIntoView({{ block: "center" }});
-        }}
-    }}
-
-    tocBtn.addEventListener("click", (e) => {{
-        e.stopPropagation();
-        toggleTocDrawer();
-    }});
-    tocCloseBtn.addEventListener("click", (e) => {{
-        e.stopPropagation();
-        tocDrawer.style.display = "none";
-    }});
-
-    // Track current visible chapter & percentage inside that chapter
-    function updateReadingProgress() {{
-        const blocks = document.querySelectorAll(".chapter-block");
-        const probeY = viewport.scrollTop + 120;
-        let currentBlock = blocks[0];
-
-        for (let i = 0; i < blocks.length; i++) {{
-            if (blocks[i].offsetTop <= probeY) {{
-                currentBlock = blocks[i];
-            }} else {{
-                break;
-            }}
-        }}
-
-        if (currentBlock) {{
-            activeChapIdx = parseInt(currentBlock.dataset.chapIdx, 10);
-            const chapTitle = allChapters[activeChapIdx]?.title || "";
-            const blockScroll = Math.max(0, probeY - currentBlock.offsetTop);
-            const chapPct = Math.min(100, Math.max(0, (blockScroll / Math.max(1, currentBlock.offsetHeight)) * 100)).toFixed(1);
-
-            chapLabel.textContent = `📖 (${{activeChapIdx + 1}}/${{allChapters.length}}) ${{chapTitle}}`;
-            progLabel.textContent = `本章進度: ${{chapPct}}%`;
-
-            try {{
-                localStorage.setItem(bookStateKey, JSON.stringify({{
-                    chapIdx: activeChapIdx,
-                    pct: parseFloat(chapPct)
-                }}));
-            }} catch (e) {{}}
-        }}
-    }}
-
-    // --- 3. INITIALIZE BOOK POSITION ---
-    function initReader() {{
-        applyPrefsToUI();
-        buildTocDrawer();
-
-        let startChap = cloudInitChap;
-        let startPct = cloudInitPct;
-
-        try {{
-            const savedBookState = localStorage.getItem(bookStateKey);
-            if (savedBookState) {{
-                const parsed = JSON.parse(savedBookState);
-                if (typeof parsed.chapIdx === "number" && parsed.chapIdx >= 0 && parsed.chapIdx < allChapters.length) {{
-                    startChap = parsed.chapIdx;
-                    startPct = parsed.pct || 0.0;
-                }}
-            }}
-        }} catch (e) {{}}
-
-        loadStartingFromChapter(startChap, startPct);
-    }}
-
-    // --- 4. SUB-PIXEL SMOOTH AUTOSCROLL ENGINE ---
-    let isScrolling = false;
-    let pixelAccumulator = 0;
-    let lastFrameTime = null;
-
-    function autoScrollStep(timestamp) {{
-        if (!isScrolling) return;
-        if (!lastFrameTime) lastFrameTime = timestamp;
-        const deltaMs = timestamp - lastFrameTime;
-        lastFrameTime = timestamp;
-
-        const pxPerSec = 6 + Math.pow(userPrefs.speed, 1.35) * 0.42;
-        pixelAccumulator += (pxPerSec * deltaMs) / 1000.0;
-
-        if (pixelAccumulator >= 1.0) {{
-            const step = Math.floor(pixelAccumulator);
-            viewport.scrollTop += step;
-            pixelAccumulator -= step;
-            appendNextChapterIfNeeded();
-        }}
-
-        if (maxLoadedChap >= allChapters.length - 1 && (viewport.scrollTop + viewport.clientHeight >= viewport.scrollHeight - 3)) {{
-            setScrollingState(false, "🎉 已到達全書結尾");
-            return;
-        }}
-        requestAnimationFrame(autoScrollStep);
-    }}
-
-    function showToast(msg) {{
-        toast.textContent = msg;
-        toast.style.opacity = "1";
-        clearTimeout(window.toastTimer);
-        window.toastTimer = setTimeout(() => {{
-            toast.style.opacity = "0";
-        }}, 950);
-    }}
-
-    function setScrollingState(active, customMsg = null) {{
-        isScrolling = active;
-        if (isScrolling) {{
-            lastFrameTime = null;
-            scrollBtn.innerHTML = "⏸ 暫停滾動";
-            showToast(customMsg || "▶️ 開始無縫滾動");
-            requestAnimationFrame(autoScrollStep);
-        }} else {{
-            scrollBtn.innerHTML = "▶️ 自動滾動";
-            showToast(customMsg || "⏸ 已暫停滾動");
-        }}
-    }}
-
-    scrollBtn.addEventListener("click", (e) => {{
-        e.stopPropagation();
-        setScrollingState(!isScrolling);
-    }});
-
-    // Touch / Click on Reading Viewport to Pause or Resume Instantly
-    let touchStartY = 0;
-    let touchStartX = 0;
-    let isDraggingTouch = false;
-
-    viewport.addEventListener("touchstart", (e) => {{
-        touchStartY = e.touches[0].clientY;
-        touchStartX = e.touches[0].clientX;
-        isDraggingTouch = false;
-    }}, {{passive: true}});
-
-    viewport.addEventListener("touchmove", (e) => {{
-        const dy = Math.abs(e.touches[0].clientY - touchStartY);
-        const dx = Math.abs(e.touches[0].clientX - touchStartX);
-        if (dy > 10 || dx > 10) {{
-            isDraggingTouch = true;
-            if (isScrolling) {{
-                setScrollingState(false, "⏸ 手動滑動已暫停自動滾動");
-            }}
-        }}
-    }}, {{passive: true}});
-
-    viewport.addEventListener("click", (e) => {{
-        if (tocDrawer.style.display === "block") {{
-            tocDrawer.style.display = "none";
-            return;
-        }}
-        if (isDraggingTouch) return;
-        setScrollingState(!isScrolling);
-    }});
-
-    window.addEventListener("keydown", (e) => {{
-        if (e.code === "Space") {{
-            e.preventDefault();
-            setScrollingState(!isScrolling);
-        }}
-    }});
-
-    viewport.addEventListener("scroll", () => {{
-        appendNextChapterIfNeeded();
-        updateReadingProgress();
-    }});
-
-    // --- 5. LIVE UI SLIDERS & THEME BUTTON ---
-    speedSlider.addEventListener("input", (e) => {{
-        userPrefs.speed = parseInt(e.target.value, 10);
-        document.getElementById("speed-val").textContent = userPrefs.speed;
-        savePrefs();
-    }});
-
-    fontSlider.addEventListener("input", (e) => {{
-        userPrefs.fontSize = parseInt(e.target.value, 10);
-        document.getElementById("font-val").textContent = userPrefs.fontSize + "px";
-        document.querySelectorAll("p.novel-para").forEach(p => {{
-            p.style.fontSize = userPrefs.fontSize + "px";
-        }});
-        savePrefs();
-    }});
-
-    brightSlider.addEventListener("input", (e) => {{
-        userPrefs.brightness = parseInt(e.target.value, 10);
-        const overlay = document.getElementById("brightness-overlay");
-        overlay.style.opacity = ((100 - userPrefs.brightness) / 100.0).toFixed(2);
-        savePrefs();
-    }});
-
-    themeBtn.addEventListener("click", (e) => {{
-        e.stopPropagation();
-        document.body.classList.remove(themes[userPrefs.themeIdx % themes.length]);
-        userPrefs.themeIdx = (userPrefs.themeIdx + 1) % themes.length;
-        document.body.classList.add(themes[userPrefs.themeIdx]);
-        savePrefs();
-    }});
-
-    // --- 6. CONTINUOUS CROSS-CHAPTER READ ALOUD (TTS) ---
-    let isSpeaking = false;
-    const synth = window.speechSynthesis;
-
-    function getAllRenderedParagraphs() {{
-        return Array.from(document.querySelectorAll("p.novel-para"));
-    }}
-
-    function findFirstVisibleParagraphElement() {{
-        const viewTop = viewport.scrollTop + 40;
-        const allParas = getAllRenderedParagraphs();
-        for (let i = 0; i < allParas.length; i++) {{
-            const el = allParas[i];
-            if ((el.offsetTop + el.offsetHeight) > viewTop) {{
-                return i;
-            }}
-        }}
-        return 0;
-    }}
-
-    function speakRenderedParagraphAt(idx) {{
-        if (!isSpeaking) return;
-        appendNextChapterIfNeeded();
-        const allParas = getAllRenderedParagraphs();
-        if (idx >= allParas.length) {{
-            stopTTS();
-            return;
-        }}
-        allParas.forEach(p => p.classList.remove("speaking-active"));
-        const activeEl = allParas[idx];
-        activeEl.classList.add("speaking-active");
-        activeEl.scrollIntoView({{ behavior: "smooth", block: "center" }});
-
-        const text = activeEl.textContent;
-        const utter = new SpeechSynthesisUtterance(text);
-        const hasChinese = /[\\u4e00-\\u9fa5]/.test(text);
-        utter.lang = hasChinese ? "zh-HK" : "en-US";
-        utter.rate = userPrefs.ttsRate || 1.1;
-
-        utter.onend = () => {{
-            if (isSpeaking) {{
-                speakRenderedParagraphAt(idx + 1);
-            }}
-        }};
-        utter.onerror = () => {{
-            stopTTS();
-        }};
-        synth.speak(utter);
-    }}
-
-    function stopTTS() {{
-        isSpeaking = false;
-        if (synth) synth.cancel();
-        ttsBtn.innerHTML = "🎧 朗讀";
-        document.querySelectorAll("p.novel-para").forEach(p => p.classList.remove("speaking-active"));
-    }}
-
-    ttsBtn.addEventListener("click", (e) => {{
-        e.stopPropagation();
-        if (!("speechSynthesis" in window)) {{
-            alert("您的瀏覽器不支援內建語音朗讀功能");
-            return;
-        }}
-        if (isSpeaking) {{
-            stopTTS();
-            showToast("🔇 已停止語音朗讀");
-        }} else {{
-            if (isScrolling) setScrollingState(false);
-            isSpeaking = true;
-            ttsBtn.innerHTML = "⏹ 停止朗讀";
-            const startIdx = findFirstVisibleParagraphElement();
-            showToast("🎧 開始跨章連續語音朗讀");
-            synth.cancel();
-            speakRenderedParagraphAt(startIdx);
-        }}
-    }});
-
-    initReader();
-</script>
-</body>
-</html>
-"""
-
-components.html(reader_html, height=820, scrolling=False)
+reader_component(
+    key="main_reader",
+    data={
+        "book": selected_book,
+        "chapter_idx": st.session_state.chapter_idx,
+        "chapter_key": f"{selected_book}::{st.session_state.chapter_idx}::{int(trad_toggle)}",
+        "title": current_title,
+        "paragraphs": paragraphs,
+        "jump_id": st.session_state.jump_id,
+        "target_scroll_pct": float(st.session_state.scroll_pct),
+        "pref_sig": f"{initial_theme_idx}:{default_speed}:{default_font}:{default_bright}",
+        "theme_idx": initial_theme_idx,
+        "speed": int(default_speed),
+        "font_size": int(default_font),
+        "brightness": int(default_bright),
+        "tts_rate": float(default_tts_rate),
+    },
+)
