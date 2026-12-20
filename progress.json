@@ -1,5 +1,5 @@
 {
-  "_last_book": "持械入宋.txt",
+  "_last_book": "桃花马上请长缨.txt",
   "嫡謀.txt": {
     "chapter_idx": 1,
     "scroll_pct": 0.0
@@ -16,5 +16,10 @@
     "font_size": 25,
     "brightness": 90,
     "tts_rate": 1.1
+  },
+  "桃花马上请长缨.txt": {
+    "chapter_idx": 0,
+    "scroll_pct": 0.0,
+    "bookmarks": []
   }
 }
