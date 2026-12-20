@@ -315,6 +315,7 @@ READER_HTML = """
 
     <div id="top-bar">
         <div class="ctrl-group">
+            <button id="sidebar-btn" type="button" class="btn secondary" title="開啟 / 收合側欄">☰ 側欄</button>
             <button id="scroll-toggle-btn" type="button" class="btn">▶️ 自動滾動</button>
             <div class="stepper-group" title="滾動速度">
                 <span class="ctrl-icon">🚀</span>
@@ -380,8 +381,8 @@ READER_CSS = """
 
     position: relative;
     width: 100%;
-    height: calc(100vh - 2.2rem);
-    min-height: 520px;
+    height: calc(100vh - 3.2rem);
+    min-height: 500px;
     display: flex;
     flex-direction: column;
     overflow: hidden;
@@ -625,6 +626,7 @@ export default function(component) {
         const viewport = parentElement.querySelector("#reader-viewport");
         const titleEl = parentElement.querySelector("#chapter-title");
         const container = parentElement.querySelector("#paragraphs-container");
+        const sidebarBtn = parentElement.querySelector("#sidebar-btn");
         const scrollBtn = parentElement.querySelector("#scroll-toggle-btn");
         const themeBtn = parentElement.querySelector("#theme-btn");
         const ttsBtn = parentElement.querySelector("#tts-btn");
@@ -881,6 +883,17 @@ export default function(component) {
         brightSlider.addEventListener("input", (e) => {
             e.stopPropagation();
             applyBrightness(e.target.value);
+        });
+
+        sidebarBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const expandBtn = document.querySelector('[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] button');
+            const collapseBtn = document.querySelector('[data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]');
+            if (expandBtn) {
+                expandBtn.click();
+            } else if (collapseBtn) {
+                collapseBtn.click();
+            }
         });
 
         scrollBtn.addEventListener("click", (e) => {
@@ -1313,20 +1326,25 @@ current_title, current_body = chapters[st.session_state.chapter_idx]
 paragraphs = [p.strip() for p in current_body.splitlines() if p.strip()]
 initial_theme_idx = THEME_OPTIONS.index(theme_choice)
 
-# Trim Streamlit default padding while keeping sidebar expand button accessible
+# Trim Streamlit default padding while keeping sidebar expand button visible & clickable
 st.markdown("""
 <style>
     .block-container {
-        padding-top: 0.8rem !important;
+        padding-top: 2.4rem !important;
         padding-bottom: 0rem !important;
         max-width: 100% !important;
     }
     header[data-testid="stHeader"] {
         background: transparent !important;
-        height: 2.2rem !important;
     }
-    [data-testid="stToolbar"] {
+    [data-testid="stToolbarActions"],
+    [data-testid="stMainMenu"],
+    [data-testid="stStatusWidget"] {
         visibility: hidden !important;
+    }
+    [data-testid="stExpandSidebarButton"] {
+        visibility: visible !important;
+        opacity: 1 !important;
     }
 </style>
 """, unsafe_allow_html=True)
