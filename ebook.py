@@ -315,7 +315,6 @@ READER_HTML = """
 
     <div id="top-bar">
         <div class="ctrl-group">
-            <button id="sidebar-btn" type="button" class="btn secondary" title="開啟 / 收合側欄">☰ 側欄</button>
             <button id="scroll-toggle-btn" type="button" class="btn">▶️ 自動滾動</button>
             <div class="stepper-group" title="滾動速度">
                 <span class="ctrl-icon">🚀</span>
@@ -621,25 +620,26 @@ export default function(component) {
     const { data, parentElement } = component;
     const themes = ["theme-dark", "theme-day", "theme-green", "theme-sepia"];
 
-    if (!parentElement.__readerCtrl) {
-        const shell = parentElement.querySelector("#reader-shell");
-        const viewport = parentElement.querySelector("#reader-viewport");
-        const titleEl = parentElement.querySelector("#chapter-title");
-        const container = parentElement.querySelector("#paragraphs-container");
-        const sidebarBtn = parentElement.querySelector("#sidebar-btn");
-        const scrollBtn = parentElement.querySelector("#scroll-toggle-btn");
-        const themeBtn = parentElement.querySelector("#theme-btn");
-        const ttsBtn = parentElement.querySelector("#tts-btn");
-        const toast = parentElement.querySelector("#tap-toast");
-        const progLabel = parentElement.querySelector("#progress-indicator");
-        const brightOverlay = parentElement.querySelector("#brightness-overlay");
+    const shell = parentElement.querySelector("#reader-shell");
+    if (!shell) return;
 
-        const speedSlider = parentElement.querySelector("#speed-slider");
-        const speedVal = parentElement.querySelector("#speed-val");
-        const fontSlider = parentElement.querySelector("#font-slider");
-        const fontVal = parentElement.querySelector("#font-val");
-        const brightSlider = parentElement.querySelector("#bright-slider");
-        const brightVal = parentElement.querySelector("#bright-val");
+    if (!shell.__readerCtrl) {
+        const viewport = shell.querySelector("#reader-viewport");
+        const titleEl = shell.querySelector("#chapter-title");
+        const container = shell.querySelector("#paragraphs-container");
+        const scrollBtn = shell.querySelector("#scroll-toggle-btn");
+        const themeBtn = shell.querySelector("#theme-btn");
+        const ttsBtn = shell.querySelector("#tts-btn");
+        const toast = shell.querySelector("#tap-toast");
+        const progLabel = shell.querySelector("#progress-indicator");
+        const brightOverlay = shell.querySelector("#brightness-overlay");
+
+        const speedSlider = shell.querySelector("#speed-slider");
+        const speedVal = shell.querySelector("#speed-val");
+        const fontSlider = shell.querySelector("#font-slider");
+        const fontVal = shell.querySelector("#font-val");
+        const brightSlider = shell.querySelector("#bright-slider");
+        const brightVal = shell.querySelector("#bright-val");
 
         const ctrl = {
             book: "",
@@ -865,12 +865,12 @@ export default function(component) {
             });
         };
 
-        bindStepper(parentElement.querySelector("#speed-minus"), () => ctrl.scrollSpeed, -1, applySpeed);
-        bindStepper(parentElement.querySelector("#speed-plus"), () => ctrl.scrollSpeed, 1, applySpeed);
-        bindStepper(parentElement.querySelector("#font-minus"), () => ctrl.fontSize, -1, applyFont);
-        bindStepper(parentElement.querySelector("#font-plus"), () => ctrl.fontSize, 1, applyFont);
-        bindStepper(parentElement.querySelector("#bright-minus"), () => ctrl.brightness, -5, applyBrightness);
-        bindStepper(parentElement.querySelector("#bright-plus"), () => ctrl.brightness, 5, applyBrightness);
+        bindStepper(shell.querySelector("#speed-minus"), () => ctrl.scrollSpeed, -1, applySpeed);
+        bindStepper(shell.querySelector("#speed-plus"), () => ctrl.scrollSpeed, 1, applySpeed);
+        bindStepper(shell.querySelector("#font-minus"), () => ctrl.fontSize, -1, applyFont);
+        bindStepper(shell.querySelector("#font-plus"), () => ctrl.fontSize, 1, applyFont);
+        bindStepper(shell.querySelector("#bright-minus"), () => ctrl.brightness, -5, applyBrightness);
+        bindStepper(shell.querySelector("#bright-plus"), () => ctrl.brightness, 5, applyBrightness);
 
         speedSlider.addEventListener("input", (e) => {
             e.stopPropagation();
@@ -883,17 +883,6 @@ export default function(component) {
         brightSlider.addEventListener("input", (e) => {
             e.stopPropagation();
             applyBrightness(e.target.value);
-        });
-
-        sidebarBtn.addEventListener("click", (e) => {
-            e.stopPropagation();
-            const expandBtn = document.querySelector('[data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapsedControl"] button');
-            const collapseBtn = document.querySelector('[data-testid="stSidebarCollapseButton"] button, [data-testid="stSidebarCollapseButton"]');
-            if (expandBtn) {
-                expandBtn.click();
-            } else if (collapseBtn) {
-                collapseBtn.click();
-            }
         });
 
         scrollBtn.addEventListener("click", (e) => {
@@ -1004,10 +993,10 @@ export default function(component) {
             setScrollingState(!ctrl.isScrolling);
         };
 
-        parentElement.__readerCtrl = ctrl;
+        shell.__readerCtrl = ctrl;
     }
 
-    const ctrl = parentElement.__readerCtrl;
+    const ctrl = shell.__readerCtrl;
     ctrl.syncFromData(data);
 
     const onKeyDown = (e) => {
@@ -1025,6 +1014,10 @@ export default function(component) {
 
     return () => {
         window.removeEventListener("keydown", onKeyDown);
+        if (!shell.isConnected && ctrl.rafId) {
+            cancelAnimationFrame(ctrl.rafId);
+            ctrl.rafId = null;
+        }
     };
 }
 """
